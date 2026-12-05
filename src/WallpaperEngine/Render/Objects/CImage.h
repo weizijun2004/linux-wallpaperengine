@@ -11,6 +11,8 @@
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+#include <string>
 #include <vector>
 
 using namespace WallpaperEngine;
@@ -34,6 +36,23 @@ public:
 
     [[nodiscard]] const Image& getImage () const;
     [[nodiscard]] glm::vec2 getSize () const;
+    [[nodiscard]] bool hitTest (const glm::vec2& scenePos) const;
+
+    // Puppet skeletal animation layer control (accessible from SceneScript)
+    [[nodiscard]] size_t getPuppetLayerCount () const;
+    [[nodiscard]] int findPuppetLayer (const std::string& nameOrId) const;
+    void playPuppetLayer (size_t index);
+    void pausePuppetLayer (size_t index);
+    void stopPuppetLayer (size_t index);
+    void setPuppetLayerFrame (size_t index, float frame);
+    [[nodiscard]] float getPuppetLayerFrame (size_t index) const;
+    [[nodiscard]] bool isPuppetLayerPlaying (size_t index) const;
+    void setPuppetLayerRate (size_t index, float rate);
+    [[nodiscard]] float getPuppetLayerRate (size_t index) const;
+    void setPuppetLayerBlend (size_t index, float blend);
+    [[nodiscard]] float getPuppetLayerBlend (size_t index) const;
+    void setPuppetLayerVisible (size_t index, bool visible);
+    [[nodiscard]] bool isPuppetLayerVisible (size_t index) const;
 
     [[nodiscard]] GLuint getSceneSpacePosition () const;
     [[nodiscard]] GLuint getCopySpacePosition () const;
@@ -76,8 +95,45 @@ protected:
     [[nodiscard]] static ResolvedTransform localTransform (const WallpaperEngine::Data::Model::Object& object);
 
 private:
+    struct PuppetBone {
+	std::string name;
+	int parent = -1;
+	glm::mat4 localBind { 1.0f };
+	glm::mat4 invBind { 1.0f };
+    };
+
+    struct PuppetKeyframe {
+	glm::vec3 pos { 0.0f };
+	glm::vec3 rot { 0.0f };
+	glm::vec3 scale { 1.0f };
+    };
+
+    struct PuppetAnimation {
+	int id = -1;
+	std::string name;
+	std::string mode = "loop";
+	float fps = 30.0f;
+	uint32_t numFrames = 0;
+	std::vector<std::vector<PuppetKeyframe>> boneFrames; // [bone][frame]
+    };
+
+    struct PuppetLayerState {
+	int id = -1;
+	std::string name;
+	int animationId = -1;
+	int animIndex = -1;
+	bool additive = false;
+	bool visible = false;
+	bool playing = true;
+	float frame = 0.0f;
+	float rate = 1.0f;
+	float blend = 1.0f;
+	const ImageAnimationLayer* source = nullptr;
+    };
+
     bool loadPuppetMesh (const glm::vec2& size);
-    void updatePuppetPositionBuffer (const glm::vec2& size);
+    void updatePuppetAnimation (float dt);
+    void updatePuppetPositionBuffer (const glm::vec2& size, const std::vector<glm::vec3>* skinnedPositions = nullptr);
     void setupPuppetGeometryCallback (Effects::CPass* pass) const;
     ResolvedTransform updateGeometryBuffers ();
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
@@ -103,6 +159,13 @@ private:
     GLsizei m_puppetIndexCount = 0;
     bool m_hasPuppetMesh = false;
     std::vector<GLfloat> m_puppetRawPositions = {};
+    std::vector<glm::uvec4> m_puppetBoneIndices = {};
+    std::vector<glm::vec4> m_puppetBoneWeights = {};
+    std::vector<PuppetBone> m_puppetBones = {};
+    std::vector<PuppetAnimation> m_puppetAnimations = {};
+    std::vector<PuppetLayerState> m_puppetLayers = {};
+    std::vector<glm::vec3> m_puppetSkinnedPositions = {};
+    float m_lastPuppetTime = -1.0f;
 
     glm::mat4 m_modelViewProjectionScreen = {};
     glm::mat4 m_modelViewProjectionPass = {};
@@ -122,6 +185,10 @@ private:
     const Image& m_image;
 
     std::vector<Effects::CPass*> m_passes = {};
+    std::vector<const ImageEffect*> m_passOwnerEffect = {};
+    std::vector<Effects::CPass*> m_activePasses = {};
+    std::vector<bool> m_lastEffectVisibility = {};
+    BlendingMode m_originalFirstBlendMode = BlendingMode_Normal;
     std::vector<MaterialPassUniquePtr> m_virtualPassess = {};
 
     glm::vec4 m_pos = {};

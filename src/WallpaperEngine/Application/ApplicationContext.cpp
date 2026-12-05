@@ -486,6 +486,20 @@ void ApplicationContext::loadSettingsFromArgv () {
 	    }
 	});
 
+    backgroundGroup.add_argument ("--x11-mode")
+	.help ("X11-only: desktop background rendering mode (desktop or root). Default: desktop")
+	.choices ("desktop", "root")
+	.default_value (std::string ("desktop"))
+	.action ([this] (const std::string& value) -> void {
+	    if (value == "desktop") {
+		this->settings.render.x11.mode = X11_MODE_DESKTOP;
+	    } else if (value == "root") {
+		this->settings.render.x11.mode = X11_MODE_ROOT;
+	    } else {
+		sLog.exception ("Invalid X11 mode: ", value);
+	    }
+	});
+
     auto& performanceGroup = program.add_group ("Performance options");
 
     performanceGroup.add_argument ("-f", "--fps")
@@ -579,6 +593,10 @@ void ApplicationContext::loadSettingsFromArgv () {
 	.help ("Disables parallax effect for the backgrounds")
 	.flag ()
 	.action ([this] (const std::string& value) -> void { this->settings.mouse.disableparallax = true; });
+    configurationGroup.add_argument ("--mouse-passthrough")
+	.help ("Allows mouse clicks to pass through to desktop backgrounds even when other windows cover the desktop")
+	.flag ()
+	.action ([this] (const std::string& value) -> void { this->settings.mouse.passthrough = true; });
 
     configurationGroup.add_argument ("-l", "--list-properties")
 	.help ("List all the available properties and their configuration")
@@ -669,7 +687,7 @@ void ApplicationContext::loadSettingsFromArgv () {
 
 	this->settings.audio.volume = std::max (0, std::min (this->settings.audio.volume, 128));
 	this->settings.screenshot.delay
-	    = std::max<uint32_t> (0, std::min<uint32_t> (this->settings.screenshot.delay, 5));
+	    = std::max<uint32_t> (0, std::min<uint32_t> (this->settings.screenshot.delay, 600));
 
 	// use std::cout on this in case logging is disabled, this way it's easy to look at what is running
 	std::stringbuf buffer;

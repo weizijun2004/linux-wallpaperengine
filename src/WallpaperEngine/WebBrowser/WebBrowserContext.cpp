@@ -4,8 +4,11 @@
 #include "WallpaperEngine/WebBrowser/CEF/SubprocessApp.h"
 #include "include/cef_app.h"
 #include "include/cef_render_handler.h"
+#include <cstring>
 #include <filesystem>
 #include <random>
+#include <sstream>
+#include <vector>
 
 using namespace WallpaperEngine::WebBrowser;
 
@@ -44,6 +47,38 @@ std::string generate_uuid_v4 () {
 }
 }
 
+int WebBrowserContext::tryExecuteSubprocess (int argc, char* argv[]) {
+    bool isSubprocess = false;
+    for (int i = 1; i < argc; i++) {
+	if (std::strncmp (argv[i], "--type=", 7) == 0) {
+	    isSubprocess = true;
+	    break;
+	}
+    }
+    if (!isSubprocess) {
+	return -1;
+    }
+
+    CefMainArgs main_args (argc, argv);
+    const CefRefPtr<CefCommandLine> commandLine = CefCommandLine::CreateCommandLine ();
+    commandLine->InitFromArgv (argc, argv);
+
+    std::vector<std::string> workshopIds;
+    if (commandLine->HasSwitch ("we-schemes")) {
+	std::istringstream ss (commandLine->GetSwitchValue ("we-schemes").ToString ());
+	std::string item;
+	while (std::getline (ss, item, ',')) {
+	    if (!item.empty ()) {
+		workshopIds.push_back (item);
+	    }
+	}
+    }
+
+    CefRefPtr<CefApp> app = new CEF::SubprocessApp (std::move (workshopIds));
+    const int exit_code = CefExecuteProcess (main_args, app, nullptr);
+    return exit_code >= 0 ? exit_code : 0;
+}
+
 WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApplication& wallpaperApplication) :
     m_browserApplication (nullptr), m_wallpaperApplication (wallpaperApplication) {
     CefMainArgs main_args (
@@ -75,7 +110,8 @@ WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApp
 
     // Configurate Chromium
     CefSettings settings;
-    std::string cache_path = (std::filesystem::temp_directory_path () / uuid::generate_uuid_v4 ()).string ();
+    this->m_cachePath = std::filesystem::temp_directory_path () / uuid::generate_uuid_v4 ();
+    const std::string cache_path = this->m_cachePath.string ();
     // CefString(&settings.locales_dir_path) = "OffScreenCEF/godot/locales";
     // CefString(&settings.resources_dir_path) = "OffScreenCEF/godot/";
     // CefString(&settings.framework_dir_path) = "OffScreenCEF/godot/";
@@ -83,9 +119,8 @@ WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApp
     //  CefString(&settings.browser_subprocess_path) = "path/to/client"
     cef_string_utf8_to_utf16 (cache_path.c_str (), cache_path.length (), &settings.root_cache_path);
     settings.windowless_rendering_enabled = true;
-#if defined(CEF_NO_SANDBOX)
+    // Always disable CEF SUID sandbox so local builds without root-owned chrome-sandbox launch renderer processes cleanly
     settings.no_sandbox = true;
-#endif
 
     // spawns two new processess
 
@@ -97,4 +132,12 @@ WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApp
 WebBrowserContext::~WebBrowserContext () {
     sLog.out ("Shutting down CEF");
     CefShutdown ();
+
+    if (!this->m_cachePath.empty ()) {
+	std::error_code ec;
+	std::filesystem::remove_all (this->m_cachePath, ec);
+	if (ec) {
+	    sLog.error ("Failed to remove CEF temp cache directory ", this->m_cachePath, ": ", ec.message ());
+	}
+    }
 }

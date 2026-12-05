@@ -41,6 +41,14 @@ GLFWOpenGLDriver::GLFWOpenGLDriver (const char* windowTitle, ApplicationContext&
 	glfwWindowHint (GLFW_RESIZABLE, GLFW_FALSE);
 	glfwWindowHint (GLFW_DECORATED, GLFW_FALSE);
 	glfwWindowHint (GLFW_FLOATING, GLFW_TRUE);
+    } else if (context.settings.render.mode == Application::ApplicationContext::DESKTOP_BACKGROUND
+	       && context.settings.render.x11.mode == Application::ApplicationContext::X11_MODE_DESKTOP) {
+	glfwWindowHint (GLFW_DECORATED, GLFW_FALSE);
+	glfwWindowHint (GLFW_RESIZABLE, GLFW_FALSE);
+	glfwWindowHint (GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+	glfwWindowHint (GLFW_FLOATING, GLFW_FALSE);
+	glfwWindowHint (GLFW_AUTO_ICONIFY, GLFW_FALSE);
+	glfwWindowHint (GLFW_VISIBLE, GLFW_FALSE);
     }
 
 #if !NDEBUG
@@ -78,9 +86,15 @@ GLFWOpenGLDriver::GLFWOpenGLDriver (const char* windowTitle, ApplicationContext&
 #endif
 }
 
-GLFWOpenGLDriver::~GLFWOpenGLDriver () { glfwTerminate (); }
+GLFWOpenGLDriver::~GLFWOpenGLDriver () {
+    delete this->m_output;
+    this->m_output = nullptr;
+    glfwTerminate ();
+}
 
 Output::Output& GLFWOpenGLDriver::getOutput () { return *this->m_output; }
+
+const Output::Output& GLFWOpenGLDriver::getOutput () const { return *this->m_output; }
 
 float GLFWOpenGLDriver::getRenderTime () const { return static_cast<float> (glfwGetTime ()); }
 

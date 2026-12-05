@@ -28,9 +28,12 @@ bool WPSchemeHandler::Open (CefRefPtr<CefRequest> request, bool& handle_request,
     }
 
     const std::string host = CefString (&parts.host);
-    const std::string path = CefString (&parts.path);
+    const std::string rawPath = CefString (&parts.path);
+    const std::string path = CefURIDecode (
+	rawPath, true, static_cast<cef_uri_unescape_rule_t> (UU_SPACES | UU_URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS)
+    );
 
-    const std::string file = path.substr (1);
+    const std::string file = path.empty () ? "" : (path[0] == '/' ? path.substr (1) : path);
 
     try {
 	// try to read the file on the current container, if the file doesn't exists
@@ -42,13 +45,14 @@ bool WPSchemeHandler::Open (CefRefPtr<CefRequest> request, bool& handle_request,
 	}
 
 	this->m_contents = this->m_assetLoader.read (file);
-	callback->Continue ();
     } catch (AssetLoadException&) {
+	this->m_contents = nullptr;
 #if !NDEBUG
 	std::cout << "Cannot read file " << file << std::endl;
 #endif
     }
 
+    callback->Continue ();
     handle_request = true;
 
     return true;
@@ -82,7 +86,7 @@ bool WPSchemeHandler::Read (
 
     bytes_read = 0;
 
-    if (this->m_contents->eof ()) {
+    if (!this->m_contents || this->m_contents->eof ()) {
 	return false;
     }
 
@@ -93,7 +97,7 @@ bool WPSchemeHandler::Read (
 	return false;
     }
 
-    bytes_read = this->m_contents->gcount ();
+    bytes_read = static_cast<int> (this->m_contents->gcount ());
 
-    return true;
+    return bytes_read > 0;
 }

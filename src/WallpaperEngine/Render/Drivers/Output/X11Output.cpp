@@ -1,9 +1,16 @@
 #include "X11Output.h"
 #include "GLFWOutputViewport.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/Drivers/GLFWOpenGLDriver.h"
 
+#define GLFW_EXPOSE_NATIVE_X11
+#include <GLFW/glfw3native.h>
+
+#include <algorithm>
+#include <climits>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/extensions/Xrandr.h>
 
 using namespace WallpaperEngine::Render::Drivers::Output;
@@ -30,8 +37,8 @@ int CustomXIOErrorHandler (Display* dsp) {
 }
 
 X11Output::X11Output (ApplicationContext& context, VideoDriver& driver) :
-    Output (context, driver), m_display (nullptr), m_pixmap (None), m_root (None), m_gc (None), m_imageData (nullptr),
-    m_imageSize (0), m_image (nullptr) {
+    Output (context, driver), m_display (nullptr), m_pixmap (None), m_root (None), m_desktopWindow (None),
+    m_gc (None), m_imageData (nullptr), m_imageSize (0), m_image (nullptr) {
     // do not use previous handler, it might stop the app under weird circumstances
     XSetErrorHandler (CustomXErrorHandler);
     XSetIOErrorHandler (CustomXIOErrorHandler);
@@ -61,25 +68,59 @@ void X11Output::free () {
     this->m_viewports.clear ();
 
     // free all the resources we've got
-    XDestroyImage (this->m_image);
-    XFreeGC (this->m_display, this->m_gc);
-    XFreePixmap (this->m_display, this->m_pixmap);
-    delete this->m_imageData;
-    XCloseDisplay (this->m_display);
+    if (this->m_image != nullptr) {
+	// m_imageData is allocated with new[], so detach before XDestroyImage frees the struct
+	this->m_image->data = nullptr;
+	XDestroyImage (this->m_image);
+	this->m_image = nullptr;
+    }
+
+    if (this->m_display != nullptr) {
+	if (this->m_gc != None) {
+	    XFreeGC (this->m_display, this->m_gc);
+	    this->m_gc = None;
+	}
+
+	if (this->m_pixmap != None) {
+	    XFreePixmap (this->m_display, this->m_pixmap);
+	    this->m_pixmap = None;
+	}
+    }
+
+    delete[] this->m_imageData;
+    this->m_imageData = nullptr;
+    this->m_imageSize = 0;
+    this->m_desktopWindow = None;
+    this->m_root = None;
+
+    if (this->m_display != nullptr) {
+	XCloseDisplay (this->m_display);
+	this->m_display = nullptr;
+    }
 }
+
+bool X11Output::isDesktopMode () const {
+    return this->m_context.settings.render.x11.mode == ApplicationContext::X11_MODE_DESKTOP;
+}
+
+Window X11Output::getDesktopWindow () const { return this->m_desktopWindow; }
 
 void* X11Output::getImageBuffer () const { return this->m_imageData; }
 
-bool X11Output::renderVFlip () const { return false; }
+bool X11Output::renderVFlip () const { return this->isDesktopMode (); }
 
 bool X11Output::renderMultiple () const { return this->m_viewports.size () > 1; }
 
-bool X11Output::haveImageBuffer () const { return true; }
+bool X11Output::haveImageBuffer () const { return !this->isDesktopMode (); }
 
 uint32_t X11Output::getImageBufferSize () const { return this->m_imageSize; }
 
 void X11Output::loadScreenInfo () {
     this->m_display = XOpenDisplay (nullptr);
+    if (this->m_display == nullptr) {
+	sLog.error ("Cannot open X11 display");
+	return;
+    }
     // set the error handling to try and recover from X disconnections
 #ifdef HAVE_XSETIOERROREXITHANDLER
     XSetIOErrorExitHandler (this->m_display, CustomXIOErrorExitHandler, this);
@@ -147,7 +188,9 @@ void X11Output::discoverOutputs (XRRScreenResources* screenResources) {
 		crtc->height
 	    );
 
-	    auto* vp = new GLFWOutputViewport { { crtc->x, crtc->y, crtc->width, crtc->height }, info->name };
+	    const int glY
+		= this->isDesktopMode () ? (this->m_fullHeight - static_cast<int> (crtc->y + crtc->height)) : crtc->y;
+	    auto* vp = new GLFWOutputViewport { { crtc->x, glY, crtc->width, crtc->height }, info->name };
 	    vp->globalPosition = { crtc->x, crtc->y };
 	    vp->logicalSize = { crtc->width, crtc->height };
 	    this->m_screens.push_back (vp);
@@ -205,6 +248,86 @@ void X11Output::validateOutputs () const {
 }
 
 void X11Output::initX11Background () {
+    if (this->isDesktopMode ()) {
+	// Size desktop window tightly to the bounding box of requested screens so unused monitors are untouched
+	int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
+	for (const auto* vp : this->m_screens) {
+	    minX = std::min (minX, vp->globalPosition.x);
+	    minY = std::min (minY, vp->globalPosition.y);
+	    maxX = std::max (maxX, vp->globalPosition.x + vp->logicalSize.x);
+	    maxY = std::max (maxY, vp->globalPosition.y + vp->logicalSize.y);
+	}
+	if (minX < maxX && minY < maxY) {
+	    this->m_windowX = minX;
+	    this->m_windowY = minY;
+	    this->m_fullWidth = maxX - minX;
+	    this->m_fullHeight = maxY - minY;
+	    for (auto* vp : this->m_screens) {
+		const int localX = vp->globalPosition.x - this->m_windowX;
+		const int localY = vp->globalPosition.y - this->m_windowY;
+		const int glY = this->m_fullHeight - (localY + vp->logicalSize.y);
+		vp->viewport = { localX, glY, vp->logicalSize.x, vp->logicalSize.y };
+	    }
+	}
+
+	const auto& glfwDriver = dynamic_cast<GLFWOpenGLDriver&> (this->m_driver);
+	const Window xwin = glfwGetX11Window (glfwDriver.getWindow ());
+	this->m_desktopWindow = xwin;
+
+	if (xwin == None) {
+	    sLog.exception ("Failed to obtain X11 window handle from GLFW");
+	}
+
+	const Atom wmWindowType = XInternAtom (this->m_display, "_NET_WM_WINDOW_TYPE", False);
+	const Atom wmWindowTypeDesktop = XInternAtom (this->m_display, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
+	XChangeProperty (
+	    this->m_display, xwin, wmWindowType, XA_ATOM, 32, PropModeReplace,
+	    reinterpret_cast<const unsigned char*> (&wmWindowTypeDesktop), 1
+	);
+
+	const Atom wmState = XInternAtom (this->m_display, "_NET_WM_STATE", False);
+	const Atom wmStates[4] = {
+	    XInternAtom (this->m_display, "_NET_WM_STATE_BELOW", False),
+	    XInternAtom (this->m_display, "_NET_WM_STATE_STICKY", False),
+	    XInternAtom (this->m_display, "_NET_WM_STATE_SKIP_TASKBAR", False),
+	    XInternAtom (this->m_display, "_NET_WM_STATE_SKIP_PAGER", False),
+	};
+	XChangeProperty (
+	    this->m_display, xwin, wmState, XA_ATOM, 32, PropModeReplace,
+	    reinterpret_cast<const unsigned char*> (wmStates), 4
+	);
+
+	const Atom wmDesktop = XInternAtom (this->m_display, "_NET_WM_DESKTOP", False);
+	const unsigned long allDesktops = 0xFFFFFFFFUL;
+	XChangeProperty (
+	    this->m_display, xwin, wmDesktop, XA_CARDINAL, 32, PropModeReplace,
+	    reinterpret_cast<const unsigned char*> (&allDesktops), 1
+	);
+
+	if (XSizeHints* sizeHints = XAllocSizeHints ()) {
+	    sizeHints->flags = USPosition | USSize;
+	    sizeHints->x = this->m_windowX;
+	    sizeHints->y = this->m_windowY;
+	    sizeHints->width = this->m_fullWidth;
+	    sizeHints->height = this->m_fullHeight;
+	    XSetWMNormalHints (this->m_display, xwin, sizeHints);
+	    XFree (sizeHints);
+	}
+
+	// Sync properties before GLFW maps the window over its separate Display connection
+	XSync (this->m_display, False);
+
+	this->m_driver.resizeWindow ({ this->m_windowX, this->m_windowY, this->m_fullWidth, this->m_fullHeight });
+	this->m_driver.showWindow ();
+	if (Display* glfwDisplay = glfwGetX11Display ()) {
+	    XFlush (glfwDisplay);
+	}
+	XMoveResizeWindow (this->m_display, xwin, this->m_windowX, this->m_windowY, this->m_fullWidth, this->m_fullHeight);
+	XLowerWindow (this->m_display, xwin);
+	XFlush (this->m_display);
+	return;
+    }
+
     // create pixmap so we can draw things in there
     this->m_pixmap = XCreatePixmap (this->m_display, this->m_root, this->m_fullWidth, this->m_fullHeight, 24);
     this->m_gc = XCreateGC (this->m_display, this->m_pixmap, 0, nullptr);
@@ -224,6 +347,10 @@ void X11Output::initX11Background () {
 }
 
 void X11Output::updateRender () const {
+    if (this->isDesktopMode ()) {
+	return;
+    }
+
     // put the image back into the screen
     XPutImage (
 	this->m_display, this->m_pixmap, this->m_gc, this->m_image, 0, 0, 0, 0, this->m_fullWidth, this->m_fullHeight

@@ -167,6 +167,9 @@ CScene::CScene (
 }
 
 CScene::~CScene () {
+    // Destroy ScriptEngine FIRST so JS GC finalizers never reference deleted CObjects
+    this->m_scriptEngine.reset ();
+
     // bloom object is in the objects list, so no need to explicitly delete it
     this->m_bloomObject = nullptr;
 
@@ -320,6 +323,11 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 	    = glm::mix (this->m_parallaxDisplacement, (centeredMouse * amount) * influence, delay);
     }
 
+    // tick keyframe timeline animations and dispatch cursor hit-testing events
+    const float dt = std::clamp (this->getDeltaTime (), 0.0f, 0.1f);
+    this->tickTimelineAnimations (dt);
+    this->updateCursorEvents ();
+
     // run a tick in the javascript logic
     this->getScriptEngine ().tick ();
 
@@ -393,6 +401,96 @@ void CScene::updateMouse (const glm::ivec4& viewport) {
 
     this->m_mousePosition.x = this->m_mousePositionNormalized.x;
     this->m_mousePosition.y = uvs.vstart + mouseY * (uvs.vend - uvs.vstart);
+}
+
+void CScene::tickTimelineAnimations (float dt) {
+    if (dt <= 0.0f) {
+	return;
+    }
+
+    for (auto* cur : this->m_objectsByRenderOrder) {
+	if (cur->is<Scripting::ScriptableObject> ()) {
+	    auto* scriptable = cur->as<Scripting::ScriptableObject> ();
+	    for (const auto& [name, entry] : scriptable->getProperties ()) {
+		entry.value.tickTimeline (dt);
+	    }
+	}
+	if (cur->is<Objects::CImage> ()) {
+	    const auto& img = cur->as<Objects::CImage> ()->getImage ();
+	    for (const auto& eff : img.effects) {
+		if (eff->visible && eff->visible->value) {
+		    eff->visible->value->tickTimeline (dt);
+		}
+		for (const auto& passOvr : eff->passOverrides) {
+		    for (const auto& [constName, setting] : passOvr->constants) {
+			if (setting && setting->value) {
+			    setting->value->tickTimeline (dt);
+			}
+		    }
+		}
+	    }
+	}
+    }
+}
+
+void CScene::updateCursorEvents () {
+    const float sceneW = static_cast<float> (this->getWidth ());
+    const float sceneH = static_cast<float> (this->getHeight ());
+    const glm::vec2 scenePos {
+	this->m_mousePositionNormalized.x * sceneW,
+	this->m_mousePositionNormalized.y * sceneH,
+    };
+
+    const bool leftDown = this->getContext ().getInputContext ().getMouseInput ().leftClick ()
+	== Input::MouseClickStatus::Clicked;
+    const bool moved = (scenePos.x != this->m_lastCursorScenePos.x || scenePos.y != this->m_lastCursorScenePos.y);
+    const bool leftPressedNow = !this->m_lastLeftClick && leftDown;
+    const bool leftReleasedNow = this->m_lastLeftClick && !leftDown;
+
+    std::set<int> currentHovered;
+    for (auto* cur : this->m_objectsByRenderOrder) {
+	if (!cur->is<Objects::CImage> ()) {
+	    continue;
+	}
+	const auto* img = cur->as<Objects::CImage> ();
+	if (!img->hitTest (scenePos)) {
+	    continue;
+	}
+
+	const int id = img->getId ();
+	currentHovered.insert (id);
+
+	if (!this->m_hoveredObjects.contains (id)) {
+	    this->m_scriptEngine->dispatchCursorEvent (id, "cursorEnter", scenePos);
+	} else if (moved) {
+	    this->m_scriptEngine->dispatchCursorEvent (id, "cursorMove", scenePos);
+	}
+
+	if (leftPressedNow) {
+	    this->m_pressedObjects.insert (id);
+	    this->m_scriptEngine->dispatchCursorEvent (id, "cursorDown", scenePos);
+	}
+    }
+
+    for (const int prevId : this->m_hoveredObjects) {
+	if (!currentHovered.contains (prevId)) {
+	    this->m_scriptEngine->dispatchCursorEvent (prevId, "cursorLeave", scenePos);
+	}
+    }
+
+    if (leftReleasedNow) {
+	for (const int pressedId : this->m_pressedObjects) {
+	    this->m_scriptEngine->dispatchCursorEvent (pressedId, "cursorUp", scenePos);
+	    if (currentHovered.contains (pressedId)) {
+		this->m_scriptEngine->dispatchCursorEvent (pressedId, "cursorClick", scenePos);
+	    }
+	}
+	this->m_pressedObjects.clear ();
+    }
+
+    this->m_hoveredObjects = std::move (currentHovered);
+    this->m_lastLeftClick = leftDown;
+    this->m_lastCursorScenePos = scenePos;
 }
 
 const Scene& CScene::getScene () const { return *this->getWallpaperData ().as<Scene> (); }

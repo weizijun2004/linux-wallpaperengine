@@ -8,6 +8,10 @@ namespace WallpaperEngine::Render::Drivers {
 class GLFWOpenGLDriver;
 }
 
+#ifdef ENABLE_X11
+struct _XDisplay;
+#endif
+
 namespace WallpaperEngine::Input::Drivers {
 /**
  * Handles mouse input for the background
@@ -15,6 +19,7 @@ namespace WallpaperEngine::Input::Drivers {
 class GLFWMouseInput final : public MouseInput {
 public:
     explicit GLFWMouseInput (const Render::Drivers::GLFWOpenGLDriver& driver);
+    ~GLFWMouseInput () override;
 
     /**
      * Takes current mouse position and updates it
@@ -46,5 +51,9 @@ private:
     glm::dvec2 m_reportedPosition = {};
     MouseClickStatus m_leftClick = Released;
     MouseClickStatus m_rightClick = Released;
+#ifdef ENABLE_X11
+    _XDisplay* m_x11Display = nullptr;
+    bool m_x11InitAttempted = false;
+#endif
 };
 } // namespace WallpaperEngine::Input::Drivers

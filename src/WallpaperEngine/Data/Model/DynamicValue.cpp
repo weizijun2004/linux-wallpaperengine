@@ -5,6 +5,9 @@
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 
+#include <algorithm>
+#include <cmath>
+
 using namespace WallpaperEngine::Data::Model;
 
 DynamicValue::DynamicValue (const DynamicValue& other) {
@@ -294,6 +297,144 @@ std::map<std::string, UserSettingUniquePtr>& DynamicValue::getProperties () { re
 
 void DynamicValue::setProperties (std::map<std::string, UserSettingUniquePtr> properties) {
     this->m_properties = std::move (properties);
+}
+
+void DynamicValue::setTimelineAnimation (TimelineAnimation animation) {
+    this->m_timelineAnimation = std::move (animation);
+    // Evaluate initial frame (frame 0) immediately so startpaused timelines match WE's frame-0 value
+    if (!this->m_timelineAnimation->channels.empty ()) {
+	this->m_timelineAnimation->applyCurrentFrame (*this, static_cast<int> (UpdateSource::Initialization));
+	this->m_timelineAnimation->dirty = false;
+    }
+}
+
+TimelineAnimation* DynamicValue::getTimelineAnimation () {
+    return this->m_timelineAnimation.has_value () ? &this->m_timelineAnimation.value () : nullptr;
+}
+
+const TimelineAnimation* DynamicValue::getTimelineAnimation () const {
+    return this->m_timelineAnimation.has_value () ? &this->m_timelineAnimation.value () : nullptr;
+}
+
+void DynamicValue::tickTimeline (float dt) {
+    if (this->m_timelineAnimation.has_value ()) {
+	this->m_timelineAnimation->tick (dt, *this);
+    }
+}
+
+void TimelineAnimation::play () {
+    this->playing = true;
+    this->dirty = true;
+    if (this->mode == "single" && this->length > 0.0f && this->currentFrame >= this->length) {
+	this->currentFrame = 0.0f;
+    }
+}
+
+void TimelineAnimation::pause () { this->playing = false; }
+
+void TimelineAnimation::stop () {
+    this->playing = false;
+    this->currentFrame = 0.0f;
+    this->dirty = true;
+}
+
+void TimelineAnimation::setFrame (float frame) {
+    if (this->length > 0.0f) {
+	this->currentFrame = std::clamp (frame, 0.0f, this->length);
+    } else {
+	this->currentFrame = std::max (0.0f, frame);
+    }
+    this->dirty = true;
+}
+
+float TimelineAnimation::sampleChannel (size_t channelIndex, float frame) const {
+    if (channelIndex >= this->channels.size () || this->channels[channelIndex].empty ()) {
+	return 0.0f;
+    }
+    const auto& keys = this->channels[channelIndex];
+    if (keys.size () == 1 || frame <= keys.front ().frame) {
+	return keys.front ().value;
+    }
+    if (frame >= keys.back ().frame) {
+	return keys.back ().value;
+    }
+    for (size_t i = 0; i + 1 < keys.size (); i++) {
+	if (frame >= keys[i].frame && frame <= keys[i + 1].frame) {
+	    const float span = keys[i + 1].frame - keys[i].frame;
+	    const float t = (span > 1e-6f) ? ((frame - keys[i].frame) / span) : 0.0f;
+	    // Smoothstep Hermite curve matching default locked tangents
+	    const float smoothT = t * t * (3.0f - 2.0f * t);
+	    return keys[i].value + (keys[i + 1].value - keys[i].value) * smoothT;
+	}
+    }
+    return keys.back ().value;
+}
+
+void TimelineAnimation::applyCurrentFrame (DynamicValue& owner, int updateSource) {
+    if (this->channels.empty ()) {
+	return;
+    }
+
+    float evalFrame = this->currentFrame;
+    if (this->mode == "mirror" && this->length > 0.0f && evalFrame > this->length) {
+	evalFrame = this->length * 2.0f - evalFrame;
+    }
+
+    const auto source = static_cast<DynamicValue::UpdateSource> (updateSource);
+    const size_t n = this->channels.size ();
+    if (n == 1) {
+	owner.update (this->sampleChannel (0, evalFrame), source);
+    } else if (n == 2) {
+	owner.update (glm::vec2 (this->sampleChannel (0, evalFrame), this->sampleChannel (1, evalFrame)), source);
+    } else if (n == 3) {
+	owner.update (
+	    glm::vec3 (
+		this->sampleChannel (0, evalFrame), this->sampleChannel (1, evalFrame),
+		this->sampleChannel (2, evalFrame)
+	    ),
+	    source
+	);
+    } else {
+	owner.update (
+	    glm::vec4 (
+		this->sampleChannel (0, evalFrame), this->sampleChannel (1, evalFrame),
+		this->sampleChannel (2, evalFrame), this->sampleChannel (3, evalFrame)
+	    ),
+	    source
+	);
+    }
+}
+
+void TimelineAnimation::tick (float dt, DynamicValue& owner) {
+    if (this->channels.empty () || (!this->playing && !this->dirty)) {
+	return;
+    }
+    if (this->playing && this->length > 0.0f && dt > 0.0f) {
+	this->currentFrame += dt * this->fps * this->rate;
+	if (this->mode == "single") {
+	    if (this->currentFrame >= this->length) {
+		this->currentFrame = this->length;
+		this->playing = false;
+	    } else if (this->currentFrame < 0.0f) {
+		this->currentFrame = 0.0f;
+		this->playing = false;
+	    }
+	} else if (this->mode == "mirror") {
+	    const float period = this->length * 2.0f;
+	    this->currentFrame = std::fmod (this->currentFrame, period);
+	    if (this->currentFrame < 0.0f) {
+		this->currentFrame += period;
+	    }
+	} else {
+	    this->currentFrame = std::fmod (this->currentFrame, this->length);
+	    if (this->currentFrame < 0.0f) {
+		this->currentFrame += this->length;
+	    }
+	}
+    }
+
+    this->dirty = false;
+    this->applyCurrentFrame (owner, static_cast<int> (DynamicValue::UpdateSource::Script));
 }
 
 void DynamicValue::propagate (UpdateSource source) const {

@@ -89,6 +89,8 @@ struct ImageEffect {
  */
 struct ImageAnimationLayer {
     int id;
+    std::string name;
+    bool additive = false;
     UserSettingUniquePtr rate;
     UserSettingUniquePtr visible;
     UserSettingUniquePtr blend;
@@ -117,6 +119,8 @@ struct ImageData {
     UserSettingUniquePtr colorBlendMode;
     /** The brightness of the image */
     UserSettingUniquePtr brightness;
+    /** Whether this layer receives cursor hit events / is solid */
+    bool solid = false;
     /** The material in use for this image */
     ModelUniquePtr model;
     /** The effects applied to this image after the material is rendered */
@@ -133,10 +137,15 @@ public:
 };
 
 struct SoundData {
-    /** Playback mode, loop, */
-    // TODO: WRITE AN ENUM FOR THIS
+    /** Playback mode: "loop", "single", "random", etc. */
     std::optional<std::string> playbackmode;
     std::vector<std::string> sounds;
+    bool startsilent = false;
+    UserSettingUniquePtr volume;
+    float minvolume = 1.0f;
+    float maxvolume = 1.0f;
+    float mintime = 0.0f;
+    float maxtime = 0.0f;
 };
 
 class Sound : public Object, public SoundData {
@@ -600,6 +609,8 @@ struct TextData {
     glm::vec2 size;
     /** Scale (x, y, z) */
     UserSettingUniquePtr scale;
+    /** Rotation angles (x, y, z) */
+    UserSettingUniquePtr angles;
     /** Text color as linear-space RGB */
     UserSettingUniquePtr color;
     /** Alpha multiplier */
@@ -610,10 +621,21 @@ struct TextData {
     std::string alignment;
     /** Vertical alignment: "top", "center", "bottom" */
     std::string verticalalign;
-    /** Padding inside the bounding box (x, y). WE writes this either as a "x y" string or as a
-     *  bare scalar meaning both axes; JsonExtensions::get<vec> accepts both forms. */
+    /** Anchor mode: "none", "left", "right", "top", "bottom", "topleft", etc. */
+    std::string anchor;
+    /** Block alignment: "left", "center", "right" */
+    std::string blockAlign;
+    /** Padding inside the bounding box (x, y). */
     glm::vec2 padding;
-    // TODO: PARSE LIMITS TOO!
+    /** Optional opaque background */
+    bool opaqueBackground = false;
+    UserSettingUniquePtr backgroundColor;
+    /** Width and row limits */
+    bool limitWidth = false;
+    UserSettingUniquePtr maxWidth;
+    bool limitRows = false;
+    int maxRows = 0;
+    bool limitUseEllipsis = false;
 };
 
 class Text : public Object, public TextData {

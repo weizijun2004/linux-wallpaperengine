@@ -8,13 +8,17 @@
 #include "SceneObject.h"
 
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <future>
+#include <glm/vec2.hpp>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/Types.h"
@@ -45,8 +49,13 @@ static constexpr ScriptLayerHandle kInvalidLayerHandle = 0;
 class ScriptEngine {
 public:
     struct LoadedModule {
+	std::string key;
+	ScriptableObject* layer = nullptr;
 	DynamicValue& value;
-	JSValue module;
+	JSValue module = JS_UNDEFINED;
+	JSValue thisObject = JS_UNDEFINED;
+	bool initialized = false;
+	bool userPropsApplied = false;
     };
     struct JSObjectAdapters {
 	std::unique_ptr<Adapters::VectorAdapter<4>> vec4;
@@ -60,97 +69,82 @@ public:
     ScriptEngine (const ScriptEngine&) = delete;
     ScriptEngine& operator= (const ScriptEngine&) = delete;
 
-    JSRuntime* getRuntime () const { return m_runtime; }
-    JSContext* getContext () const { return m_context; }
-    JSValue getGlobalThis () const { return m_globalThis; }
-    LoadedModule* getRunningModule () const { return m_runningModule; }
-    JSValue dynamicToJs (DynamicValue& value) const;
+    [[nodiscard]] JSRuntime* getRuntime () const { return m_runtime; }
+    [[nodiscard]] JSContext* getContext () const { return m_context; }
+    [[nodiscard]] JSValue getGlobalThis () const { return m_globalThis; }
+    [[nodiscard]] LoadedModule* getRunningModule () const { return m_runningModule; }
+    [[nodiscard]] JSValue dynamicToJs (DynamicValue& value) const;
+
+    static void jsToDynamicValue (JSContext* ctx, JSValue val, DynamicValue& source, bool preserveAlpha = false);
 
     /**
-     * Evaluate a WallpaperEngine script's update() function.
-     *
-     * @param key The full JS script text (ES6 module with export function update(value))
-     * @param currentValue The current value to pass to update()
-     * @return The modified value from update(), or a copy of currentValue on error
+     * Evaluate and register a WallpaperEngine property script.
      */
     void queueScript (const std::string& key, DynamicValue& currentValue, ScriptableObject& object);
 
     /**
+     * Evaluate and register an effect property/shader-constant script,
+     * binding `thisLayer` to the owning image layer and `thisObject` to the effect wrapper.
+     */
+    void queueEffectScript (
+	const std::string& key, DynamicValue& currentValue, ScriptableObject& layer, Data::Model::ImageEffect* effect
+    );
+
+    /**
+     * Dispatch a cursor event (`cursorEnter`, `cursorLeave`, `cursorClick`,
+     * `cursorDown`, `cursorUp`, `cursorMove`) to all loaded modules belonging to `objectId`.
+     */
+    void dispatchCursorEvent (int objectId, const char* eventName, const glm::vec2& worldPos);
+
+    /**
+     * Returns a duped JSValue wrapping `object` (cached per ScriptableObject*).
+     */
+    JSValue getOrCreateLayerObject (ScriptableObject& object);
+
+    /**
+     * Returns a duped JSValue wrapping `effect` (cached per ImageEffect*).
+     */
+    JSValue getOrCreateEffectObject (Data::Model::ImageEffect* effect);
+
+    /**
      * Runs a frame tick in the javascript engine. Dispatches any pending events,
-     * timeouts, intervals AND calls any update() functions.
+     * timeouts, intervals AND calls any init/applyUserProperties/update functions.
      */
     void tick ();
 
     // -------------------------------------------------------------------
-    // Layer-script API (Phase 2 — dynamic text)
+    // Layer-script API (kept intact for compatibility)
     // -------------------------------------------------------------------
-    //
-    // Wallpaper Engine text-object scripts follow a lifecycle pattern that
-    // cannot be evaluated with the simple `update(value) -> value` contract
-    // above. They typically look like:
-    //
-    //   'use strict';
-    //   export var scriptProperties = createScriptProperties()…finish();
-    //   export function init()   { /* subscribe to events, cache data    */ }
-    //   export function update() { thisLayer.text = computeCurrentText(); }
-    //
-    // The script mutates a `thisLayer` object in place instead of returning
-    // a value, and lifecycle functions are optional. The API below keeps
-    // per-layer state alive across frames so `init()` runs once and
-    // `update()` re-runs every tick.
-
-    /**
-     * Create a persistent "layer script" from a WE text-object script.
-     *
-     * @param scriptSource The full JS script text.
-     * @param initialScriptProps Initial values for scriptProperties entries.
-     *        Ownership stays with the caller; we only snapshot current values.
-     * @param initialText Initial value of `thisLayer.text` (usually the
-     *        static placeholder carried in the JSON).
-     * @return A positive handle, or kInvalidLayerHandle if evaluation failed.
-     */
     ScriptLayerHandle createLayerScript (
 	const std::string& scriptSource, std::map<std::string, UserSettingUniquePtr>& initialScriptProps,
 	const std::string& initialText
     );
-
-    /**
-     * Advance a layer by one frame.
-     *
-     * On the first call, invokes `init()` (if defined) before `update()`.
-     * Updates a `thisScene` context visible to the script (time, fps).
-     * Silently no-ops if the handle is invalid.
-     */
     void tickLayer (ScriptLayerHandle handle, double time, double deltaTime, double fps);
-
-    /**
-     * Read the current value of `thisLayer.text` for the given layer.
-     * Returns an empty string if the handle is invalid.
-     */
     std::string layerText (ScriptLayerHandle handle);
-
-    /**
-     * Tear down a layer: invokes `destroy()` (if defined) and frees state.
-     */
     void destroyLayer (ScriptLayerHandle handle);
 
-    const JSObjectAdapters& getAdapters () const { return m_adapters; }
-    const Render::Wallpapers::CScene& getScene () const { return m_scene; }
-    const std::map<std::string, std::unique_ptr<Modules::ScriptModule>>& getModules () const { return m_modules; }
+    [[nodiscard]] const JSObjectAdapters& getAdapters () const { return m_adapters; }
+    [[nodiscard]] const Render::Wallpapers::CScene& getScene () const { return m_scene; }
+    [[nodiscard]] Render::Wallpapers::CScene& getScene () { return m_scene; }
+    [[nodiscard]] const EngineObject& getEngineObject () const { return *m_engineObject; }
+    [[nodiscard]] const std::map<std::string, std::unique_ptr<Modules::ScriptModule>>& getModules () const {
+	return m_modules;
+    }
 
 private:
+    void queueModuleInternal (
+	const std::string& key, DynamicValue& currentValue, ScriptableObject* layer, JSValue thisObject
+    );
+    void bindModuleContext (LoadedModule& module);
     JSValue call (JSValue module, int argc, JSValueConst argv[], const char* name);
 
     void installBuiltins ();
-
     void notifyMediaUpdate (const Media::MediaSource::MediaInfo& media);
-
-    // Installs globalThis.__layers and related helpers. Called lazily.
     void ensureLayerRegistry ();
 
     JSRuntime* m_runtime = nullptr;
     JSContext* m_context = nullptr;
-    JSValue m_globalThis;
+    JSValue m_globalThis = JS_UNDEFINED;
     Render::Wallpapers::CScene& m_scene;
     std::unique_ptr<EngineObject> m_engineObject;
     std::unique_ptr<InputObject> m_inputObject;
@@ -159,9 +153,15 @@ private:
     std::unique_ptr<ScriptPropertiesObject> m_scriptPropertiesObject;
 
     std::map<std::string, std::unique_ptr<Modules::ScriptModule>> m_modules = {};
-    std::map<std::string, LoadedModule> m_scriptModules = {};
+    std::vector<std::unique_ptr<LoadedModule>> m_scriptModules = {};
+    std::unordered_map<ScriptableObject*, JSValue> m_layerObjects = {};
+    std::unordered_map<Data::Model::ImageEffect*, JSValue> m_effectObjects = {};
+
+    JSClassID m_effectClassId = 0;
+    JSClassDef m_effectDefinition {};
 
     LoadedModule* m_runningModule = nullptr;
+    uint64_t m_nextModuleSeq = 0;
 
     ScriptLayerHandle m_nextLayerId = 1;
     bool m_layerRegistryReady = false;

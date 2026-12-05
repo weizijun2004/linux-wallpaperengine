@@ -71,6 +71,10 @@ struct ParticleInstance {
 	float lifetime { 1.0f };
     } initial;
 
+    // Historical trail positions for ropetrail renderer (newest at index 0)
+    std::vector<glm::vec3> trailHistory;
+    float trailTimer { 0.0f };
+
     bool alive { false };
 
     // Get normalized lifetime position (0.0 to 1.0)
@@ -163,9 +167,12 @@ protected:
     // Rendering
     void renderSprites ();
     void renderRope ();
+    void renderRopeTrails ();
     void setupPass ();
     void setupGeometryCallbacks ();
     void setupParticleUniforms ();
+    void setupChildren ();
+    void updateResolvedTransform ();
     void updateMatrices ();
     void applyParallaxToModelMatrix ();
     void updateParticleViewProjection ();
@@ -243,7 +250,17 @@ private:
     float m_ropeUVScale { 1.0f };
     bool m_ropeUVScrolling { false };
     bool m_ropeUVSmoothing { true }; // rope only
+    bool m_ropeFadeAlpha { false }; // ropetrail: fade alpha along trail
+    bool m_ropeFadeSize { false }; // ropetrail: fade size along trail
     bool m_uniformLifetimes { false }; // true when lifetime min==max (enables UV smoothing)
+
+    // Resolved parent-inherited transform
+    glm::vec3 m_resolvedScale { 1.0f };
+    glm::vec3 m_resolvedAngles { 0.0f };
+
+    // Owned child particle systems (from m_particle.children)
+    std::vector<ObjectUniquePtr> m_childObjects;
+    std::vector<std::unique_ptr<CParticle>> m_childParticles;
 
     // Per-vertex float counts for different renderer types
     static constexpr int SPRITE_FLOATS_PER_VERTEX = 17;

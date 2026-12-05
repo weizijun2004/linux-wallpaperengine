@@ -25,10 +25,10 @@
 #include <algorithm>
 #include <climits>
 #include <numeric>
+#include <thread>
 #include <unistd.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
-#include <thread>
 
 #define FULLSCREEN_CHECK_WAIT_TIME 250
 
@@ -66,8 +66,41 @@ WallpaperApplication::WallpaperApplication (ApplicationContext& context) : m_con
     this->initializeSubsystems ();
     this->loadBackgrounds ();
     this->setupProperties ();
-    this->setupBrowser ();
+    if (!this->m_context.settings.general.onlyListProperties) {
+	this->setupBrowser ();
+    }
     this->initializePlaylists ();
+}
+
+WallpaperApplication::~WallpaperApplication () {
+    if (this->m_screenshotThread.joinable ()) {
+	this->m_screenshotThread.join ();
+    }
+
+    // Tear down in strict reverse dependency order:
+    // 1. RenderContext first while OpenGL context (m_videoDriver), CEF (m_browserContext),
+    //    AudioContext, MediaSource, and Backgrounds are all still alive.
+    this->m_renderContext.reset ();
+
+    // 2. Audio subsystems before SDL_Quit and FullScreenDetector.
+    this->m_audioContext.reset ();
+    this->m_audioDriver.reset ();
+    this->m_audioDetector.reset ();
+    this->m_audioRecorder.reset ();
+    SDL_Quit ();
+
+    // 3. FullScreenDetector before VideoDriver.
+    this->m_fullScreenDetector.reset ();
+    this->m_videoDriver.reset ();
+
+    // 4. CEF shutdown after CWeb is destroyed, before backgrounds (WPSchemeHandlerFactory).
+    this->m_browserContext.reset ();
+
+    // 5. Backgrounds (may hold MediaCoverAdapter referencing m_mediaSource).
+    this->m_backgrounds.clear ();
+
+    // 6. MediaSource last.
+    this->m_mediaSource.reset ();
 }
 
 void WallpaperApplication::initializeSubsystems () {
@@ -619,7 +652,10 @@ void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename
     const std::string extStr = extension.string ();
 
     // Offload pixel processing and saving to a background thread to avoid hitches
-    std::thread ([captures, width, height, vflip, extStr, filename] () {
+    if (this->m_screenshotThread.joinable ()) {
+	this->m_screenshotThread.join ();
+    }
+    this->m_screenshotThread = std::thread ([captures, width, height, vflip, extStr, filename] () {
 	auto* bitmap = new uint8_t[width * height * 3] { 0 };
 
 	for (const auto& capture : captures) {
@@ -660,7 +696,7 @@ void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename
 	}
 
 	delete[] bitmap;
-    }).detach ();
+    });
 }
 
 void WallpaperApplication::setupOutput () {
@@ -957,8 +993,6 @@ void WallpaperApplication::cleanup () {
 #if DEMOMODE
     close_encoder ();
 #endif /* DEMOMODE */
-
-    SDL_Quit ();
 }
 
 void WallpaperApplication::show () {

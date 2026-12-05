@@ -19,6 +19,7 @@ public:
     JSValue instantiate ();
 
     void free (uint32_t vectorId);
+    void releasePrototype ();
 
 private:
     JSValue m_prototype;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 
 extern "C" {
@@ -47,10 +48,6 @@ public:
 
     /**
      * Gets the next packet in the queue
-     *
-     * WARNING: BLOCKS UNTIL SOME DATA IS READ FROM IT
-     *
-     * @return
      */
     void dequeuePacket ();
 
@@ -83,10 +80,19 @@ public:
      * @return If the stream is to be repeated at the end or not
      */
     [[nodiscard]] bool isRepeat () const;
-    /**
-     * Stops decoding and playback of the stream
-     */
+
+    /** Starts or resumes playback (seeking to start if stopped or at EOF) */
+    void play ();
+    /** Pauses playback while keeping current stream position */
+    void pause ();
+    /** Stops playback and rewinds back to the beginning */
     void stop ();
+    /** @return true if the stream is currently playing */
+    [[nodiscard]] bool isPlaying () const;
+
+    void setVolume (float volume);
+    [[nodiscard]] float getVolume () const;
+
     /**
      * @return The file data buffer
      */
@@ -119,6 +125,12 @@ public:
      * @return The SDL_mutex used for thread synchronization
      */
     [[nodiscard]] SDL_mutex* getMutex () const;
+
+    [[nodiscard]] bool isShuttingDown () const;
+    [[nodiscard]] bool isEOF () const;
+    void setEOF (bool eof);
+    bool consumeSeekRequest ();
+    void clearQueue ();
 
     /**
      * Reads a frame from the audio stream, resamples it to the driver's settings
@@ -157,14 +169,33 @@ private:
      */
     void initialize ();
 
+    bool tryDequeuePacket ();
+    int fillSilence (uint8_t* audioBuffer, int bufferSize) const;
+    void applyVolume (uint8_t* audioBuffer, int dataSize) const;
+
     /** The SwrContext that handles resampling */
     SwrContext* m_swrctx = nullptr;
     /** The audio context this stream will be played under */
     AudioContext& m_audioContext;
     /** If this stream was properly initialized or not */
-    bool m_initialized = false;
+    std::atomic<bool> m_initialized { false };
     /** Repeat enabled? */
-    bool m_repeat = false;
+    std::atomic<bool> m_repeat { false };
+    /** Playback state */
+    std::atomic<bool> m_playing { true };
+    /** Per-stream volume multiplier */
+    std::atomic<float> m_volume { 1.0f };
+    /** End-of-file reached in non-repeat mode */
+    std::atomic<bool> m_eof { false };
+    /** Pending seek-to-start request for the read thread */
+    std::atomic<bool> m_seekRequested { false };
+    /** Pending codec flush request for the decode thread */
+    std::atomic<bool> m_flushCodec { false };
+    /** Permanent shutdown flag set in destructor */
+    std::atomic<bool> m_shutdown { false };
+    /** Remaining packet bytes being decoded */
+    int m_audioPktSize = 0;
+
     /** The codec context that contains the original audio format information */
     AVCodecContext* m_context = nullptr;
     /** The format context that controls how data is read off the file */

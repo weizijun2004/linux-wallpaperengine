@@ -303,11 +303,11 @@ void TextureParser::parseAnimations (Texture& header, const BinaryReader& file) 
 }
 
 uint32_t TextureParser::parseTextureFlags (uint32_t value) {
-    if (value < TextureFlags_All) {
-	return value;
+    if ((value & ~static_cast<uint32_t> (TextureFlags_All)) != 0) {
+	sLog.error ("unknown texture flags: ", value);
     }
 
-    sLog.exception ("unknown texture flags: ", value);
+    return static_cast<TextureFlags> (value & static_cast<uint32_t> (TextureFlags_All));
 }
 
 FIF TextureParser::parseFIF (uint32_t value) {

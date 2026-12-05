@@ -2,6 +2,10 @@
 
 #include "WallpaperEngine/Render/Camera.h"
 
+#include <map>
+#include <set>
+#include <vector>
+
 #include "WallpaperEngine/Render/CWallpaper.h"
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 
@@ -48,6 +52,8 @@ public:
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
     void updateMouse (const glm::ivec4& viewport);
+    void updateCursorEvents ();
+    void tickTimelineAnimations (float dt);
 
     friend class CWallpaper;
 
@@ -67,6 +73,10 @@ private:
     glm::vec2 m_mousePositionLast = {};
     glm::vec2 m_mousePositionNormalized = {};
     glm::vec2 m_parallaxDisplacement = {};
+    std::set<int> m_hoveredObjects = {};
+    std::set<int> m_pressedObjects = {};
+    bool m_lastLeftClick = false;
+    glm::vec2 m_lastCursorScenePos { -1.0f, -1.0f };
     std::shared_ptr<const CFBO> _rt_4FrameBuffer = nullptr;
     std::shared_ptr<const CFBO> _rt_8FrameBuffer = nullptr;
     std::shared_ptr<const CFBO> _rt_Bloom = nullptr;

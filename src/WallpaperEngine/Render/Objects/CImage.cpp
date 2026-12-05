@@ -3,13 +3,16 @@
 #include "CRenderable.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <sstream>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/gtx/rotate_vector.hpp>
 #undef GLM_ENABLE_EXPERIMENTAL
@@ -73,38 +76,118 @@ std::optional<glm::vec3> findMagentaCompositeTint (const Image& image, const std
 
 struct PuppetMeshBlock {
     size_t headerOffset = 0;
+    size_t verticesOffset = 0;
     uint32_t vertexBytes = 0;
     uint32_t indexBytes = 0;
+    size_t vertexStride = 80;
 };
 
-std::optional<PuppetMeshBlock> findPuppetMeshBlock (
-    const BinaryReader& reader, size_t markerSize, size_t mdlsOffset, size_t meshHeaderSize, size_t vertexStride
-) {
-    for (size_t offset = markerSize; offset + meshHeaderSize + sizeof (uint32_t) < mdlsOffset; offset++) {
-	reader.base ().seekg (static_cast<std::streamoff> (offset + sizeof (uint32_t)), std::ios::beg);
-	const uint32_t candidateVertexBytes = reader.nextUInt32 ();
-	const size_t verticesOffset = offset + meshHeaderSize;
+std::string readCString (const std::vector<char>& data, size_t& pos) {
+    if (pos >= data.size ()) {
+	return {};
+    }
+    size_t end = pos;
+    while (end < data.size () && data[end] != '\0') {
+	++end;
+    }
+    std::string result (data.data () + pos, end - pos);
+    pos = (end < data.size ()) ? (end + 1) : data.size ();
+    return result;
+}
+
+template <typename T> bool readPOD (const std::vector<char>& data, size_t& pos, T& out) {
+    if (pos + sizeof (T) > data.size ()) {
+	return false;
+    }
+    std::memcpy (&out, data.data () + pos, sizeof (T));
+    pos += sizeof (T);
+    return true;
+}
+
+std::optional<PuppetMeshBlock> findPuppetMeshBlock (const std::vector<char>& data, size_t startOffset, size_t mdlsOffset) {
+    // Match exact layout [vertexBytes][vertices][indexBytes][indices] ending right at mdlsOffset
+    for (size_t offset = startOffset; offset + sizeof (uint32_t) * 2 < mdlsOffset; offset++) {
+	uint32_t candidateVertexBytes = 0;
+	std::memcpy (&candidateVertexBytes, data.data () + offset, sizeof (uint32_t));
+	const size_t verticesOffset = offset + sizeof (uint32_t);
 	const size_t indexLengthOffset = verticesOffset + candidateVertexBytes;
 
-	if (candidateVertexBytes == 0 || candidateVertexBytes % vertexStride != 0
-	    || indexLengthOffset + sizeof (uint32_t) > mdlsOffset) {
+	if (candidateVertexBytes < 52 || indexLengthOffset + sizeof (uint32_t) > mdlsOffset) {
 	    continue;
 	}
 
-	reader.base ().seekg (static_cast<std::streamoff> (indexLengthOffset), std::ios::beg);
-	const uint32_t candidateIndexBytes = reader.nextUInt32 ();
+	uint32_t candidateIndexBytes = 0;
+	std::memcpy (&candidateIndexBytes, data.data () + indexLengthOffset, sizeof (uint32_t));
 	const size_t indicesOffset = indexLengthOffset + sizeof (uint32_t);
-	if (candidateIndexBytes == 0 || candidateIndexBytes % (sizeof (uint16_t) * 3) != 0
-	    || indicesOffset + candidateIndexBytes > mdlsOffset) {
+
+	if (candidateIndexBytes == 0 || candidateIndexBytes % (sizeof (uint16_t) * 3) != 0) {
 	    continue;
 	}
 
-	return PuppetMeshBlock { .headerOffset = offset,
-				 .vertexBytes = candidateVertexBytes,
-				 .indexBytes = candidateIndexBytes };
+	if (indicesOffset + candidateIndexBytes != mdlsOffset) {
+	    continue;
+	}
+
+	// Determine stride (52 for MDLV0016, 80 for MDLV0019/0021/0023) using max vertex index
+	const size_t indexCount = candidateIndexBytes / sizeof (uint16_t);
+	uint16_t maxIdx = 0;
+	for (size_t i = 0; i < indexCount; i++) {
+	    uint16_t idx = 0;
+	    std::memcpy (&idx, data.data () + indicesOffset + i * sizeof (uint16_t), sizeof (uint16_t));
+	    if (idx > maxIdx) {
+		maxIdx = idx;
+	    }
+	}
+	const size_t minVerts = static_cast<size_t> (maxIdx) + 1;
+
+	size_t stride = 0;
+	if (minVerts > 0 && candidateVertexBytes == minVerts * 52) {
+	    stride = 52;
+	} else if (minVerts > 0 && candidateVertexBytes == minVerts * 80) {
+	    stride = 80;
+	} else if (candidateVertexBytes % 80 == 0 && (candidateVertexBytes / 80) >= minVerts) {
+	    stride = 80;
+	} else if (candidateVertexBytes % 52 == 0 && (candidateVertexBytes / 52) >= minVerts) {
+	    stride = 52;
+	} else {
+	    continue;
+	}
+
+	return PuppetMeshBlock {
+	    .headerOffset = offset,
+	    .verticesOffset = verticesOffset,
+	    .vertexBytes = candidateVertexBytes,
+	    .indexBytes = candidateIndexBytes,
+	    .vertexStride = stride,
+	};
     }
 
     return std::nullopt;
+}
+
+float lerpAngle (float a, float b, float t) {
+    float diff = std::fmod (b - a + glm::pi<float> (), glm::two_pi<float> ());
+    if (diff < 0.0f) {
+	diff += glm::two_pi<float> ();
+    }
+    diff -= glm::pi<float> ();
+    return a + diff * t;
+}
+
+glm::mat4 composeBoneTRS (const glm::vec3& pos, const glm::vec3& rot, const glm::vec3& scale) {
+    glm::mat4 m (1.0f);
+    m = glm::translate (m, pos);
+    if (rot.z != 0.0f) {
+	m = glm::rotate (m, rot.z, glm::vec3 (0.0f, 0.0f, 1.0f));
+    }
+    if (rot.y != 0.0f) {
+	m = glm::rotate (m, rot.y, glm::vec3 (0.0f, 1.0f, 0.0f));
+    }
+    if (rot.x != 0.0f) {
+	m = glm::rotate (m, rot.x, glm::vec3 (1.0f, 0.0f, 0.0f));
+    }
+    m = glm::scale (m, scale);
+    return m;
 }
 }
 
@@ -182,6 +265,26 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     this->registerProperty ("alpha", *image.alpha->value);
     this->registerProperty ("color", *image.color->value);
     this->registerProperty ("parallaxDepth", *image.parallaxDepth->value);
+
+    // Register effect visibility & shader constant scripts so thisLayer/thisObject bind properly
+    for (const auto& eff : image.effects) {
+	if (eff->visible && eff->visible->value && eff->visible->value->getScriptSource ().has_value ()) {
+	    scene.getScriptEngine ().queueEffectScript (
+		"effect." + std::to_string (image.id) + "." + eff->name + ".visible", *eff->visible->value, *this,
+		eff.get ()
+	    );
+	}
+	for (const auto& passOvr : eff->passOverrides) {
+	    for (const auto& [constName, setting] : passOvr->constants) {
+		if (setting && setting->value && setting->value->getScriptSource ().has_value ()) {
+		    scene.getScriptEngine ().queueEffectScript (
+			"effect." + std::to_string (image.id) + "." + eff->name + "." + constName, *setting->value,
+			*this, eff.get ()
+		    );
+		}
+	    }
+	}
+    }
 
     // get scene width and height to calculate positions
     auto scene_width = static_cast<float> (scene.getWidth ());
@@ -432,74 +535,256 @@ bool CImage::loadPuppetMesh (const glm::vec2& size) {
 	std::vector<char> data { std::istreambuf_iterator<char> (*stream), std::istreambuf_iterator<char> () };
 
 	constexpr size_t markerSize = 9;
-	constexpr size_t meshHeaderSize = sizeof (uint32_t) * 2;
-	constexpr size_t vertexStride = 80;
-	constexpr size_t positionOffset = 0;
-	constexpr size_t uvOffset = 72;
-
-	const std::string puppetVersion
-	    = data.size () >= markerSize ? std::string (data.data (), strlen ("MDLV0021")) : "";
-	if (puppetVersion != "MDLV0021" && puppetVersion != "MDLV0023") {
-	    sLog.error ("Unsupported puppet model header ", puppetVersion, " in ", *this->getImage ().model->puppet);
+	if (data.size () < markerSize || std::memcmp (data.data (), "MDLV", 4) != 0) {
+	    sLog.error ("Invalid puppet model header in ", *this->getImage ().model->puppet);
 	    return false;
 	}
 
-	const size_t mdlsOffset = [&data] () -> size_t {
-	    for (size_t offset = markerSize; offset + strlen ("MDLS") < data.size (); offset++) {
-		if (std::memcmp (data.data () + offset, "MDLS", strlen ("MDLS")) == 0) {
+	const std::string puppetVersion (data.data (), 8);
+
+	auto findTag = [&data] (const char* tag, size_t from) -> size_t {
+	    const size_t tagLen = std::strlen (tag);
+	    for (size_t offset = from; offset + tagLen < data.size (); offset++) {
+		if (std::memcmp (data.data () + offset, tag, tagLen) == 0) {
 		    return offset;
 		}
 	    }
 	    return data.size ();
-	}();
+	};
 
-	auto meshBuffer = std::make_unique<char[]> (data.size ());
-	std::copy (data.begin (), data.end (), meshBuffer.get ());
-	const BinaryReader reader (std::make_shared<MemoryStream> (std::move (meshBuffer), data.size ()));
-	const auto meshBlock = findPuppetMeshBlock (reader, markerSize, mdlsOffset, meshHeaderSize, vertexStride);
+	const size_t mdlsOffset = findTag ("MDLS", markerSize);
+	const size_t mdlaOffset = findTag ("MDLA", mdlsOffset < data.size () ? mdlsOffset + 4 : markerSize);
+
+	// Skip past header + material string so we scan cleanly for mesh block
+	size_t scanStart = markerSize + 12;
+	if (scanStart < mdlsOffset) {
+	    (void) readCString (data, scanStart);
+	} else {
+	    scanStart = markerSize;
+	}
+
+	const auto meshBlock = findPuppetMeshBlock (data, scanStart, mdlsOffset);
 	if (!meshBlock.has_value ()) {
 	    sLog.error ("Could not find a usable MDLV mesh block in ", *this->getImage ().model->puppet);
 	    return false;
 	}
 
+	const size_t vertexStride = meshBlock->vertexStride;
 	const size_t vertexCount = meshBlock->vertexBytes / vertexStride;
-	const size_t verticesOffset = meshBlock->headerOffset + meshHeaderSize;
+	const size_t verticesOffset = meshBlock->verticesOffset;
 	const size_t indicesOffset = verticesOffset + meshBlock->vertexBytes + sizeof (uint32_t);
 	const size_t indexCount = meshBlock->indexBytes / sizeof (uint16_t);
+
+	const size_t boneIdxOffset = (vertexStride == 52) ? 12 : 40;
+	const size_t boneWeightOffset = (vertexStride == 52) ? 28 : 56;
+	const size_t uvOffset = (vertexStride == 52) ? 44 : 72;
+
 	std::vector<GLfloat> texcoords;
 	std::vector<GLushort> indices;
 
 	this->m_puppetRawPositions.clear ();
+	this->m_puppetBoneIndices.clear ();
+	this->m_puppetBoneWeights.clear ();
 	this->m_puppetRawPositions.reserve (vertexCount * 3);
+	this->m_puppetBoneIndices.reserve (vertexCount);
+	this->m_puppetBoneWeights.reserve (vertexCount);
 	texcoords.reserve (vertexCount * 2);
 	indices.reserve (indexCount);
 
 	for (size_t index = 0; index < vertexCount; index++) {
-	    const size_t vertexOffset = verticesOffset + index * vertexStride;
-	    reader.base ().seekg (static_cast<std::streamoff> (vertexOffset + positionOffset), std::ios::beg);
-	    const float x = reader.nextFloat ();
-	    const float y = reader.nextFloat ();
-	    const float z = reader.nextFloat ();
-	    reader.base ().seekg (static_cast<std::streamoff> (vertexOffset + uvOffset), std::ios::beg);
-	    const float u = reader.nextFloat ();
-	    const float v = reader.nextFloat ();
+	    const size_t vo = verticesOffset + index * vertexStride;
+	    float x = 0.0f, y = 0.0f, z = 0.0f, u = 0.0f, v = 0.0f;
+	    uint32_t bi[4] = { 0, 0, 0, 0 };
+	    float bw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+	    std::memcpy (&x, data.data () + vo + 0, sizeof (float));
+	    std::memcpy (&y, data.data () + vo + 4, sizeof (float));
+	    std::memcpy (&z, data.data () + vo + 8, sizeof (float));
+	    std::memcpy (bi, data.data () + vo + boneIdxOffset, sizeof (bi));
+	    std::memcpy (bw, data.data () + vo + boneWeightOffset, sizeof (bw));
+	    std::memcpy (&u, data.data () + vo + uvOffset, sizeof (float));
+	    std::memcpy (&v, data.data () + vo + uvOffset + 4, sizeof (float));
 
 	    this->m_puppetRawPositions.push_back (x);
 	    this->m_puppetRawPositions.push_back (y);
 	    this->m_puppetRawPositions.push_back (z);
+	    this->m_puppetBoneIndices.emplace_back (bi[0], bi[1], bi[2], bi[3]);
+	    this->m_puppetBoneWeights.emplace_back (bw[0], bw[1], bw[2], bw[3]);
 	    texcoords.push_back (u);
 	    texcoords.push_back (v);
 	}
 
-	reader.base ().seekg (static_cast<std::streamoff> (indicesOffset), std::ios::beg);
 	for (size_t index = 0; index < indexCount; index++) {
 	    uint16_t value = 0;
-	    reader.next (reinterpret_cast<char*> (&value), sizeof (value));
+	    std::memcpy (&value, data.data () + indicesOffset + index * sizeof (uint16_t), sizeof (uint16_t));
 	    if (value >= vertexCount) {
 		sLog.error ("Invalid puppet mesh index ", value, " in ", *this->getImage ().model->puppet);
 		return false;
 	    }
 	    indices.push_back (value);
+	}
+
+	// Parse MDLS skeleton chunk (if present)
+	this->m_puppetBones.clear ();
+	if (mdlsOffset + markerSize < data.size ()) {
+	    size_t pos = mdlsOffset;
+	    (void) readCString (data, pos); // e.g. MDLS0002
+	    uint32_t sectionEnd = 0;
+	    uint32_t numBones = 0;
+	    if (readPOD (data, pos, sectionEnd) && readPOD (data, pos, numBones) && numBones < 4096) {
+		this->m_puppetBones.resize (numBones);
+		for (uint32_t b = 0; b < numBones; b++) {
+		    auto& bone = this->m_puppetBones[b];
+		    bone.name = readCString (data, pos);
+		    uint32_t unk = 0;
+		    int32_t parent = -1;
+		    uint32_t matSize = 0;
+		    if (!readPOD (data, pos, unk) || !readPOD (data, pos, parent) || !readPOD (data, pos, matSize)) {
+			this->m_puppetBones.clear ();
+			break;
+		    }
+		    bone.parent = parent;
+		    if (matSize == 64 && pos + 64 <= data.size ()) {
+			float m[16];
+			std::memcpy (m, data.data () + pos, 64);
+			bone.localBind = glm::make_mat4 (m);
+		    }
+		    pos += matSize;
+		    (void) readCString (data, pos); // JSON constraints
+		}
+
+		// Compute world bind & inverse bind matrices (supports arbitrary bone parent order)
+		std::vector<glm::mat4> worldBind (this->m_puppetBones.size (), glm::mat4 (1.0f));
+		std::vector<bool> resolved (this->m_puppetBones.size (), false);
+		std::function<glm::mat4 (size_t, int)> resolveBind = [&] (size_t idx, int depth) -> glm::mat4 {
+		    if (idx >= this->m_puppetBones.size () || depth > 128) {
+			return glm::mat4 (1.0f);
+		    }
+		    if (resolved[idx]) {
+			return worldBind[idx];
+		    }
+		    const int parentIdx = this->m_puppetBones[idx].parent;
+		    if (parentIdx >= 0 && static_cast<size_t> (parentIdx) < this->m_puppetBones.size ()
+			&& static_cast<size_t> (parentIdx) != idx) {
+			worldBind[idx] = resolveBind (static_cast<size_t> (parentIdx), depth + 1)
+			    * this->m_puppetBones[idx].localBind;
+		    } else {
+			worldBind[idx] = this->m_puppetBones[idx].localBind;
+		    }
+		    resolved[idx] = true;
+		    return worldBind[idx];
+		};
+
+		for (size_t b = 0; b < this->m_puppetBones.size (); b++) {
+		    const glm::mat4 wb = resolveBind (b, 0);
+		    this->m_puppetBones[b].invBind = glm::inverse (wb);
+		}
+	    }
+	}
+
+	// Parse MDLA animations chunk (if present)
+	this->m_puppetAnimations.clear ();
+	if (mdlaOffset + markerSize < data.size () && !this->m_puppetBones.empty ()) {
+	    size_t pos = mdlaOffset;
+	    (void) readCString (data, pos); // MDLA0003 / MDLA0005
+	    uint32_t sectionEnd = 0;
+	    uint32_t numAnims = 0;
+	    if (readPOD (data, pos, sectionEnd) && readPOD (data, pos, numAnims) && numAnims < 512) {
+		this->m_puppetAnimations.reserve (numAnims);
+		for (uint32_t a = 0; a < numAnims; a++) {
+		    PuppetAnimation anim;
+		    uint32_t aid = 0, aunk = 0;
+		    if (!readPOD (data, pos, aid) || !readPOD (data, pos, aunk)) {
+			break;
+		    }
+		    anim.id = static_cast<int> (aid);
+		    anim.name = readCString (data, pos);
+		    anim.mode = readCString (data, pos);
+
+		    float fps = 30.0f;
+		    uint32_t numFrames = 0, aunk2 = 0, numAnimBones = 0;
+		    if (!readPOD (data, pos, fps) || !readPOD (data, pos, numFrames) || !readPOD (data, pos, aunk2)
+			|| !readPOD (data, pos, numAnimBones)) {
+			break;
+		    }
+		    anim.fps = (fps > 0.0f) ? fps : 30.0f;
+		    anim.numFrames = numFrames;
+		    anim.boneFrames.resize (numAnimBones);
+
+		    bool animOk = true;
+		    for (uint32_t b = 0; b < numAnimBones; b++) {
+			uint32_t bunk0 = 0, byteSize = 0;
+			if (!readPOD (data, pos, bunk0) || !readPOD (data, pos, byteSize)
+			    || pos + byteSize > data.size ()) {
+			    animOk = false;
+			    break;
+			}
+			const size_t frameCount = byteSize / 36;
+			anim.boneFrames[b].resize (frameCount);
+			for (size_t f = 0; f < frameCount; f++) {
+			    float vals[9];
+			    std::memcpy (vals, data.data () + pos + f * 36, 36);
+			    anim.boneFrames[b][f] = PuppetKeyframe {
+				.pos = { vals[0], vals[1], vals[2] },
+				.rot = { vals[3], vals[4], vals[5] },
+				.scale = { vals[6], vals[7], vals[8] },
+			    };
+			}
+			pos += byteSize;
+		    }
+		    if (!animOk) {
+			break;
+		    }
+
+		    // Skip standard 9-byte trailer (2 uint32 counts + 1 byte) between animations
+		    if (pos + 8 <= data.size ()) {
+			uint32_t c1 = 0, c2 = 0;
+			(void) readPOD (data, pos, c1);
+			(void) readPOD (data, pos, c2);
+			if (pos < data.size ()) {
+			    pos += 1;
+			}
+		    }
+
+		    this->m_puppetAnimations.push_back (std::move (anim));
+		}
+	    }
+	}
+
+	// Build runtime animation layer states from scene.json animationLayers
+	this->m_puppetLayers.clear ();
+	for (const auto& layer : this->m_image.animationLayers) {
+	    PuppetLayerState st;
+	    st.id = layer->id;
+	    st.name = layer->name;
+	    st.additive = layer->additive;
+	    st.animationId = layer->animation ? layer->animation->value->getInt () : -1;
+	    st.visible = layer->visible ? layer->visible->value->getBool () : false;
+	    st.rate = layer->rate ? layer->rate->value->getFloat () : 1.0f;
+	    st.blend = layer->blend ? layer->blend->value->getFloat () : 1.0f;
+	    st.playing = st.visible;
+	    st.source = layer.get ();
+	    for (size_t ai = 0; ai < this->m_puppetAnimations.size (); ai++) {
+		if (this->m_puppetAnimations[ai].id == st.animationId) {
+		    st.animIndex = static_cast<int> (ai);
+		    break;
+		}
+	    }
+	    this->m_puppetLayers.push_back (std::move (st));
+	}
+
+	// If puppet has animations in .mdl but scene.json gave no animationLayers, play the first animation
+	if (this->m_puppetLayers.empty () && !this->m_puppetAnimations.empty ()) {
+	    PuppetLayerState st;
+	    st.id = 0;
+	    st.name = this->m_puppetAnimations[0].name;
+	    st.animationId = this->m_puppetAnimations[0].id;
+	    st.animIndex = 0;
+	    st.visible = true;
+	    st.playing = true;
+	    st.rate = 1.0f;
+	    st.blend = 1.0f;
+	    this->m_puppetLayers.push_back (std::move (st));
 	}
 
 	this->updatePuppetPositionBuffer (size);
@@ -515,7 +800,8 @@ bool CImage::loadPuppetMesh (const glm::vec2& size) {
 	this->m_puppetIndexCount = static_cast<GLsizei> (indices.size ());
 	sLog.out (
 	    "Loaded puppet mesh ", *this->getImage ().model->puppet, " version=", puppetVersion,
-	    " vertices=", vertexCount, " indices=", this->m_puppetIndexCount
+	    " stride=", vertexStride, " vertices=", vertexCount, " indices=", this->m_puppetIndexCount,
+	    " bones=", this->m_puppetBones.size (), " anims=", this->m_puppetAnimations.size ()
 	);
 
 	return true;
@@ -525,17 +811,190 @@ bool CImage::loadPuppetMesh (const glm::vec2& size) {
     }
 }
 
-void CImage::updatePuppetPositionBuffer (const glm::vec2& size) {
+void CImage::updatePuppetAnimation (float dt) {
+    if (!this->m_hasPuppetMesh || this->m_puppetBones.empty () || this->m_puppetAnimations.empty ()
+	|| this->m_puppetLayers.empty ()) {
+	return;
+    }
+
+    const size_t numBones = this->m_puppetBones.size ();
+
+    // Advance layer frames
+    bool anyActive = false;
+    for (auto& layer : this->m_puppetLayers) {
+	if (layer.animIndex < 0 || static_cast<size_t> (layer.animIndex) >= this->m_puppetAnimations.size ()) {
+	    continue;
+	}
+	if (!layer.visible || layer.blend <= 0.0f) {
+	    continue;
+	}
+	anyActive = true;
+	const auto& anim = this->m_puppetAnimations[static_cast<size_t> (layer.animIndex)];
+	const float maxFrame = (anim.numFrames > 1) ? static_cast<float> (anim.numFrames - 1) : 0.0f;
+	if (layer.playing && maxFrame > 0.0f && dt > 0.0f) {
+	    layer.frame += dt * anim.fps * layer.rate;
+	    if (anim.mode == "single") {
+		if (layer.frame >= maxFrame) {
+		    layer.frame = maxFrame;
+		    layer.playing = false;
+		} else if (layer.frame < 0.0f) {
+		    layer.frame = 0.0f;
+		    layer.playing = false;
+		}
+	    } else if (anim.mode == "mirror") {
+		const float period = maxFrame * 2.0f;
+		layer.frame = std::fmod (layer.frame, period);
+		if (layer.frame < 0.0f) {
+		    layer.frame += period;
+		}
+	    } else {
+		layer.frame = std::fmod (layer.frame, maxFrame);
+		if (layer.frame < 0.0f) {
+		    layer.frame += maxFrame;
+		}
+	    }
+	}
+    }
+
+    if (!anyActive) {
+	return;
+    }
+
+    // Evaluate blended local bone transforms
+    std::vector<glm::mat4> localAnim (numBones, glm::mat4 (1.0f));
+    for (size_t b = 0; b < numBones; b++) {
+	glm::vec3 blendedPos (0.0f);
+	glm::vec3 blendedRot (0.0f);
+	glm::vec3 blendedScale (0.0f);
+	float weightSum = 0.0f;
+	glm::vec3 addPos (0.0f);
+	glm::vec3 addRot (0.0f);
+
+	for (const auto& layer : this->m_puppetLayers) {
+	    if (!layer.visible || layer.blend <= 0.0f || layer.animIndex < 0) {
+		continue;
+	    }
+	    const auto& anim = this->m_puppetAnimations[static_cast<size_t> (layer.animIndex)];
+	    if (b >= anim.boneFrames.size () || anim.boneFrames[b].empty ()) {
+		continue;
+	    }
+
+	    const auto& keys = anim.boneFrames[b];
+	    const float maxFrame = (anim.numFrames > 1) ? static_cast<float> (anim.numFrames - 1) : 0.0f;
+	    float evalFrame = layer.frame;
+	    if (anim.mode == "mirror" && maxFrame > 0.0f && evalFrame > maxFrame) {
+		evalFrame = maxFrame * 2.0f - evalFrame;
+	    }
+	    evalFrame = std::clamp (evalFrame, 0.0f, static_cast<float> (keys.size () - 1));
+
+	    const size_t f0 = static_cast<size_t> (std::floor (evalFrame));
+	    const size_t f1 = std::min (f0 + 1, keys.size () - 1);
+	    const float frac = evalFrame - static_cast<float> (f0);
+
+	    const auto& k0 = keys[f0];
+	    const auto& k1 = keys[f1];
+	    const glm::vec3 pos = glm::mix (k0.pos, k1.pos, frac);
+	    const glm::vec3 rot {
+		lerpAngle (k0.rot.x, k1.rot.x, frac),
+		lerpAngle (k0.rot.y, k1.rot.y, frac),
+		lerpAngle (k0.rot.z, k1.rot.z, frac),
+	    };
+	    const glm::vec3 scale = glm::mix (k0.scale, k1.scale, frac);
+
+	    if (layer.additive) {
+		addPos += (pos - keys[0].pos) * layer.blend;
+		addRot += (rot - keys[0].rot) * layer.blend;
+	    } else {
+		blendedPos += pos * layer.blend;
+		blendedRot += rot * layer.blend;
+		blendedScale += scale * layer.blend;
+		weightSum += layer.blend;
+	    }
+	}
+
+	if (weightSum > 0.0f) {
+	    blendedPos = blendedPos / weightSum + addPos;
+	    blendedRot = blendedRot / weightSum + addRot;
+	    blendedScale = blendedScale / weightSum;
+	    localAnim[b] = composeBoneTRS (blendedPos, blendedRot, blendedScale);
+	} else {
+	    localAnim[b] = this->m_puppetBones[b].localBind;
+	}
+    }
+
+    // Propagate world bone matrices & compute skin matrices
+    std::vector<glm::mat4> worldAnim (numBones, glm::mat4 (1.0f));
+    std::vector<bool> resolved (numBones, false);
+    std::function<glm::mat4 (size_t, int)> resolveAnim = [&] (size_t idx, int depth) -> glm::mat4 {
+	if (idx >= numBones || depth > 128) {
+	    return glm::mat4 (1.0f);
+	}
+	if (resolved[idx]) {
+	    return worldAnim[idx];
+	}
+	const int parentIdx = this->m_puppetBones[idx].parent;
+	if (parentIdx >= 0 && static_cast<size_t> (parentIdx) < numBones && static_cast<size_t> (parentIdx) != idx) {
+	    worldAnim[idx] = resolveAnim (static_cast<size_t> (parentIdx), depth + 1) * localAnim[idx];
+	} else {
+	    worldAnim[idx] = localAnim[idx];
+	}
+	resolved[idx] = true;
+	return worldAnim[idx];
+    };
+
+    std::vector<glm::mat4> skinMatrices (numBones);
+    for (size_t b = 0; b < numBones; b++) {
+	skinMatrices[b] = resolveAnim (b, 0) * this->m_puppetBones[b].invBind;
+    }
+
+    // CPU linear blend skinning
+    const size_t vertexCount = this->m_puppetBoneIndices.size ();
+    this->m_puppetSkinnedPositions.resize (vertexCount);
+    for (size_t v = 0; v < vertexCount; v++) {
+	const glm::vec4 restPos (
+	    this->m_puppetRawPositions[v * 3 + 0],
+	    this->m_puppetRawPositions[v * 3 + 1],
+	    this->m_puppetRawPositions[v * 3 + 2],
+	    1.0f
+	);
+	const auto& bi = this->m_puppetBoneIndices[v];
+	const auto& bw = this->m_puppetBoneWeights[v];
+
+	glm::vec3 skinned (0.0f);
+	float totalW = 0.0f;
+	for (int k = 0; k < 4; k++) {
+	    const float w = bw[k];
+	    const uint32_t idx = bi[k];
+	    if (w > 0.0f && idx < numBones) {
+		skinned += glm::vec3 (skinMatrices[idx] * restPos) * w;
+		totalW += w;
+	    }
+	}
+	this->m_puppetSkinnedPositions[v] = (totalW > 1e-5f) ? (skinned / totalW) : glm::vec3 (restPos);
+    }
+
+    this->updatePuppetPositionBuffer (this->m_size, &this->m_puppetSkinnedPositions);
+}
+
+void CImage::updatePuppetPositionBuffer (const glm::vec2& size, const std::vector<glm::vec3>* skinnedPositions) {
     if (this->m_puppetRawPositions.empty ()) {
 	return;
     }
 
     std::vector<GLfloat> positions;
     positions.reserve (this->m_puppetRawPositions.size ());
-    for (size_t index = 0; index + 2 < this->m_puppetRawPositions.size (); index += 3) {
-	positions.push_back (size.x / 2.0f + this->m_puppetRawPositions[index]);
-	positions.push_back (size.y / 2.0f - this->m_puppetRawPositions[index + 1]);
-	positions.push_back (this->m_puppetRawPositions[index + 2]);
+    if (skinnedPositions != nullptr && skinnedPositions->size () * 3 == this->m_puppetRawPositions.size ()) {
+	for (const auto& p : *skinnedPositions) {
+	    positions.push_back (size.x / 2.0f + p.x);
+	    positions.push_back (size.y / 2.0f - p.y);
+	    positions.push_back (p.z);
+	}
+    } else {
+	for (size_t index = 0; index + 2 < this->m_puppetRawPositions.size (); index += 3) {
+	    positions.push_back (size.x / 2.0f + this->m_puppetRawPositions[index]);
+	    positions.push_back (size.y / 2.0f - this->m_puppetRawPositions[index + 1]);
+	    positions.push_back (this->m_puppetRawPositions[index + 2]);
+	}
     }
 
     if (this->m_puppetSpacePosition == GL_NONE) {
@@ -607,19 +1066,6 @@ void CImage::setup () {
 	if (this->m_image.effects.empty ()) {
 	    return;
 	}
-
-	// Some have attempted to declare effects with visible set to false.
-	bool allEffectsInvisible = true;
-	for (const auto& cur : this->m_image.effects) {
-	    if (cur->visible->value->getBool ()) {
-		allEffectsInvisible = false;
-		break;
-	    }
-	}
-
-	if (allEffectsInvisible) {
-	    return;
-	}
     }
 
     const auto& debug = this->getScene ().getContext ().getApp ().getContext ().settings.render.debug;
@@ -629,20 +1075,15 @@ void CImage::setup () {
 	this->m_passes.push_back (
 	    new CPass (*this, std::make_shared<FBOProvider> (this), *cur, std::nullopt, std::nullopt, std::nullopt)
 	);
+	this->m_passOwnerEffect.push_back (nullptr);
     }
 
-    // prepare the passes list
+    // prepare the passes list (build all effects so dynamic script visibility toggles work at runtime)
     if (!debug.baseOnly && !this->getImage ().effects.empty ()) {
 	// generate the effects used by this material
 	for (const auto& cur : this->m_image.effects) {
 	    if (std::find (debug.skipEffects.begin (), debug.skipEffects.end (), static_cast<int> (cur->id))
 		!= debug.skipEffects.end ()) {
-		continue;
-	    }
-
-	    // do not add non-visible effects, this might need some adjustements tho as some effects might not be
-	    // visible but affect the output of the image...
-	    if (!cur->visible->value->getBool ()) {
 		continue;
 	    }
 
@@ -652,8 +1093,6 @@ void CImage::setup () {
 	    for (const auto& fbo : cur->effect->fbos) {
 		fboProvider->create (*fbo, this->m_texture->getFlags (), this->getSize ());
 	    }
-
-	    // TODO: MAKE USE OF ZIP OPERATOR IN BOOST? WAY OVERKILL JUST FOR THIS...
 
 	    auto curEffect = cur->effect->passes.begin ();
 	    auto endEffect = cur->effect->passes.end ();
@@ -698,6 +1137,7 @@ void CImage::setup () {
 		    this->m_passes.push_back (new CPass (
 			*this, fboProvider, config, std::nullopt, std::nullopt, (*curEffect)->target.value ()
 		    ));
+		    this->m_passOwnerEffect.push_back (cur.get ());
 		} else {
 		    for (auto& pass : (*curEffect)->material.value ()->passes) {
 			const auto override = curOverride != endOverride
@@ -710,6 +1150,7 @@ void CImage::setup () {
 			this->m_passes.push_back (
 			    new CPass (*this, fboProvider, *pass, override, (*curEffect)->binds, target)
 			);
+			this->m_passOwnerEffect.push_back (cur.get ());
 		    }
 
 		    if (curOverride != endOverride) {
@@ -744,6 +1185,7 @@ void CImage::setup () {
 		**this->m_materials.compatibilityMaterials.back ()->passes.begin (),
 		*this->m_materials.compatibilityOverrides.back (), std::nullopt, std::nullopt
 	    ));
+	    this->m_passOwnerEffect.push_back (nullptr);
 	}
     }
 
@@ -764,15 +1206,11 @@ void CImage::setup () {
 	    *this, std::make_shared<FBOProvider> (this), **this->m_materials.colorBlending.material->passes.begin (),
 	    *this->m_materials.colorBlending.override, std::nullopt, std::nullopt
 	));
+	this->m_passOwnerEffect.push_back (nullptr);
     }
 
-    // if there's more than one pass the blendmode has to be moved from the beginning to the end
-    if (this->m_passes.size () > 1) {
-	const auto first = this->m_passes.begin ();
-	const auto last = this->m_passes.rbegin ();
-
-	(*last)->setBlendingMode ((*first)->getBlendingMode ());
-	(*first)->setBlendingMode (BlendingMode_Normal);
+    if (!this->m_passes.empty ()) {
+	this->m_originalFirstBlendMode = this->m_passes.front ()->getBlendingMode ();
     }
 
     CRenderable::setup ();
@@ -782,21 +1220,58 @@ void CImage::setup () {
 }
 
 void CImage::setupPasses () {
-    // do a pass on everything and setup proper inputs and values
+    // Snapshot effect visibility and build active pass list
+    this->m_lastEffectVisibility.clear ();
+    this->m_lastEffectVisibility.reserve (this->m_image.effects.size ());
+    for (const auto& eff : this->m_image.effects) {
+	this->m_lastEffectVisibility.push_back (eff->visible->value->getBool ());
+    }
+
+    this->m_activePasses.clear ();
+    bool anyEffectVisible = false;
+    for (size_t i = 0; i < this->m_passes.size (); i++) {
+	const ImageEffect* owner = (i < this->m_passOwnerEffect.size ()) ? this->m_passOwnerEffect[i] : nullptr;
+	if (owner != nullptr) {
+	    if (!owner->visible->value->getBool ()) {
+		continue;
+	    }
+	    anyEffectVisible = true;
+	}
+	this->m_activePasses.push_back (this->m_passes[i]);
+    }
+
+    if (this->m_image.model->passthrough && !anyEffectVisible) {
+	this->m_activePasses.clear ();
+	return;
+    }
+
+    if (this->m_activePasses.empty ()) {
+	return;
+    }
+
+    // Move blending mode to the final active pass
+    if (this->m_activePasses.size () > 1) {
+	this->m_activePasses.back ()->setBlendingMode (this->m_originalFirstBlendMode);
+	this->m_activePasses.front ()->setBlendingMode (BlendingMode_Normal);
+    } else {
+	this->m_activePasses.front ()->setBlendingMode (this->m_originalFirstBlendMode);
+    }
+
+    // Reset FBO ping-pong state before wiring
+    this->m_currentMainFBO = this->m_mainFBO;
+    this->m_currentSubFBO = this->m_subFBO;
+
     std::shared_ptr<const CFBO> drawTo = this->m_currentMainFBO;
     std::shared_ptr<const TextureProvider> asInput = this->getTexture ();
     GLuint texcoord = this->getTexCoordCopy ();
 
-    auto cur = this->m_passes.begin ();
-    auto end = this->m_passes.end ();
+    auto cur = this->m_activePasses.begin ();
+    auto end = this->m_activePasses.end ();
     bool first = true;
     bool inTargetEffectSequence = false;
     std::shared_ptr<const TextureProvider> effectInput = nullptr;
 
     for (; cur != end; ++cur) {
-	// TODO: PROPERLY CHECK EFFECT'S VISIBILITY AND TAKE IT INTO ACCOUNT
-	// TODO: THIS REQUIRES ON-THE-FLY EVALUATION OF EFFECTS VISIBILITY TO FIGURE OUT
-	// TODO: WHICH ONE IS THE LAST + A FEW OTHER THINGS
 	Effects::CPass* pass = *cur;
 	std::shared_ptr<const CFBO> prevDrawTo = drawTo;
 	bool writesToTarget = false;
@@ -819,10 +1294,7 @@ void CImage::setupPasses () {
 	pass->setViewProjectionMatrix (&this->m_viewProjectionMatrix);
 
 	writesToTarget = this->configurePassTarget (pass, drawTo, asInput, effectInput, inTargetEffectSequence);
-	// determine if it's the last element in the list as this is a screen-copy-like process
-	// TODO: PROPERLY CHECK IF THIS IS ALL THAT'S NEEDED
 	if (!writesToTarget && this->shouldRenderFinalPass (std::next (cur) == end)) {
-	    // TODO: PROPERLY CHECK EFFECT'S VISIBILITY AND TAKE IT INTO ACCOUNT
 	    spacePosition = this->getSceneSpacePosition ();
 	    drawTo = this->getScene ().getFBO ();
 	    projection = &this->m_modelViewProjectionScreen;
@@ -852,7 +1324,7 @@ void CImage::setupPasses () {
 }
 
 bool CImage::shouldRenderFinalPass (bool isLastPass) const {
-    if (!isLastPass || !this->getImage ().visible->value->getBool ()) {
+    if (!isLastPass) {
 	return false;
     }
 
@@ -916,10 +1388,40 @@ void CImage::render () {
 	return;
     }
 
+    if (this->getImage ().alpha->value->getFloat () <= 0.0001f) {
+	return;
+    }
+
+    // Re-wire active passes if any effect visibility changed at runtime via scripts
+    if (this->m_lastEffectVisibility.size () == this->m_image.effects.size ()) {
+	bool visChanged = false;
+	for (size_t i = 0; i < this->m_image.effects.size (); i++) {
+	    if (this->m_lastEffectVisibility[i] != this->m_image.effects[i]->visible->value->getBool ()) {
+		visChanged = true;
+		break;
+	    }
+	}
+	if (visChanged) {
+	    this->setupPasses ();
+	}
+    }
+
+    if (this->m_activePasses.empty ()) {
+	return;
+    }
+
     glColorMask (true, true, true, true);
 
     // Always update screen transform (handles rotation + parallax dynamically)
     this->updateScreenSpacePosition ();
+
+    // Update puppet skeletal animation & CPU skinning
+    if (this->m_hasPuppetMesh && !this->m_puppetBones.empty ()) {
+	const float now = this->getScene ().getTime ();
+	float dt = (this->m_lastPuppetTime >= 0.0f) ? std::clamp (now - this->m_lastPuppetTime, 0.0f, 0.1f) : 0.0f;
+	this->m_lastPuppetTime = now;
+	this->updatePuppetAnimation (dt);
+    }
 
 #if !NDEBUG
     std::string str = "Image ";
@@ -934,9 +1436,9 @@ void CImage::render () {
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
 #endif /* DEBUG */
 
-    auto cur = this->m_passes.begin ();
+    auto cur = this->m_activePasses.begin ();
 
-    for (const auto end = this->m_passes.end (); cur != end; ++cur) {
+    for (const auto end = this->m_activePasses.end (); cur != end; ++cur) {
 	if (std::next (cur) == end) {
 	    glColorMask (true, true, true, false);
 	}
@@ -1107,16 +1609,18 @@ void CImage::updateScreenSpacePosition () {
     glm::mat4 mvp
 	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * rotModel;
 
-    // Apply parallax displacement if enabled
-    if (this->getScene ().getScene ().camera.parallax.enabled
+    // Apply parallax displacement if enabled and this layer has non-zero parallax depth
+    if (this->getScene ().getScene ().camera.parallax.enabled->value->getBool ()
 	&& !this->getScene ().getContext ().getApp ().getContext ().settings.mouse.disableparallax) {
-	const double parallaxAmount = this->getScene ().getScene ().camera.parallax.amount->value->getFloat ();
 	const glm::vec2 depth = this->getImage ().parallaxDepth->value->getVec2 ();
-	const glm::vec2* displacement = this->getScene ().getParallaxDisplacement ();
-	const float referenceSize = static_cast<float> (this->getScene ().getWidth ());
-	float x = (depth.x + parallaxAmount) * displacement->x * referenceSize;
-	float y = (depth.y + parallaxAmount) * displacement->y * referenceSize;
-	mvp = glm::translate (mvp, { x, y, 0.0f });
+	if (depth.x != 0.0f || depth.y != 0.0f) {
+	    const glm::vec2* displacement = this->getScene ().getParallaxDisplacement ();
+	    const float sceneW = static_cast<float> (this->getScene ().getWidth ());
+	    const float sceneH = static_cast<float> (this->getScene ().getHeight ());
+	    const float x = depth.x * displacement->x * sceneW;
+	    const float y = depth.y * displacement->y * sceneH;
+	    mvp = glm::translate (mvp, { x, y, 0.0f });
+	}
     }
 
     this->m_modelViewProjectionScreen = mvp;
@@ -1149,3 +1653,128 @@ GLuint CImage::getPassSpacePosition () const { return this->m_passSpacePosition;
 GLuint CImage::getTexCoordCopy () const { return this->m_texcoordCopy; }
 
 GLuint CImage::getTexCoordPass () const { return this->m_texcoordPass; }
+
+bool CImage::hitTest (const glm::vec2& scenePos) const {
+    if (!this->m_initialized || !this->getImage ().visible->value->getBool ()) {
+	return false;
+    }
+    const auto transform = this->resolveTransform (this->getImage ());
+    const glm::vec2 scaledSize = glm::abs (this->getSize () * glm::vec2 (transform.scale));
+    if (scaledSize.x <= 0.0f || scaledSize.y <= 0.0f) {
+	return false;
+    }
+
+    glm::vec2 center (transform.origin.x, transform.origin.y);
+    if (this->getImage ().alignment.find ("top") != std::string::npos) {
+	center.y -= scaledSize.y * 0.5f;
+    } else if (this->getImage ().alignment.find ("bottom") != std::string::npos) {
+	center.y += scaledSize.y * 0.5f;
+    }
+    if (this->getImage ().alignment.find ("left") != std::string::npos) {
+	center.x += scaledSize.x * 0.5f;
+    } else if (this->getImage ().alignment.find ("right") != std::string::npos) {
+	center.x -= scaledSize.x * 0.5f;
+    }
+
+    glm::vec2 local = scenePos - center;
+    if (transform.angle != 0.0f) {
+	local = rotateVec2 (local, -transform.angle);
+    }
+
+    const glm::vec2 half = scaledSize * 0.5f;
+    return std::abs (local.x) <= half.x && std::abs (local.y) <= half.y;
+}
+
+size_t CImage::getPuppetLayerCount () const { return this->m_puppetLayers.size (); }
+
+int CImage::findPuppetLayer (const std::string& nameOrId) const {
+    for (size_t i = 0; i < this->m_puppetLayers.size (); i++) {
+	if (this->m_puppetLayers[i].name == nameOrId) {
+	    return static_cast<int> (i);
+	}
+    }
+    try {
+	const int id = std::stoi (nameOrId);
+	for (size_t i = 0; i < this->m_puppetLayers.size (); i++) {
+	    if (this->m_puppetLayers[i].id == id || this->m_puppetLayers[i].animationId == id) {
+		return static_cast<int> (i);
+	    }
+	}
+	if (id >= 0 && static_cast<size_t> (id) < this->m_puppetLayers.size ()) {
+	    return id;
+	}
+    } catch (...) { }
+    return -1;
+}
+
+void CImage::playPuppetLayer (size_t index) {
+    if (index >= this->m_puppetLayers.size ()) {
+	return;
+    }
+    auto& layer = this->m_puppetLayers[index];
+    layer.visible = true;
+    layer.playing = true;
+    if (layer.animIndex >= 0 && static_cast<size_t> (layer.animIndex) < this->m_puppetAnimations.size ()) {
+	const auto& anim = this->m_puppetAnimations[static_cast<size_t> (layer.animIndex)];
+	if (anim.mode == "single" && anim.numFrames > 1 && layer.frame >= static_cast<float> (anim.numFrames - 1)) {
+	    layer.frame = 0.0f;
+	}
+    }
+}
+
+void CImage::pausePuppetLayer (size_t index) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].playing = false;
+    }
+}
+
+void CImage::stopPuppetLayer (size_t index) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].playing = false;
+	this->m_puppetLayers[index].frame = 0.0f;
+    }
+}
+
+void CImage::setPuppetLayerFrame (size_t index, float frame) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].frame = frame;
+    }
+}
+
+float CImage::getPuppetLayerFrame (size_t index) const {
+    return (index < this->m_puppetLayers.size ()) ? this->m_puppetLayers[index].frame : 0.0f;
+}
+
+bool CImage::isPuppetLayerPlaying (size_t index) const {
+    return (index < this->m_puppetLayers.size ()) ? this->m_puppetLayers[index].playing : false;
+}
+
+void CImage::setPuppetLayerRate (size_t index, float rate) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].rate = rate;
+    }
+}
+
+float CImage::getPuppetLayerRate (size_t index) const {
+    return (index < this->m_puppetLayers.size ()) ? this->m_puppetLayers[index].rate : 1.0f;
+}
+
+void CImage::setPuppetLayerBlend (size_t index, float blend) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].blend = blend;
+    }
+}
+
+float CImage::getPuppetLayerBlend (size_t index) const {
+    return (index < this->m_puppetLayers.size ()) ? this->m_puppetLayers[index].blend : 1.0f;
+}
+
+void CImage::setPuppetLayerVisible (size_t index, bool visible) {
+    if (index < this->m_puppetLayers.size ()) {
+	this->m_puppetLayers[index].visible = visible;
+    }
+}
+
+bool CImage::isPuppetLayerVisible (size_t index) const {
+    return (index < this->m_puppetLayers.size ()) ? this->m_puppetLayers[index].visible : false;
+}

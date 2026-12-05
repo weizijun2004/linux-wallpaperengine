@@ -2,6 +2,7 @@
 
 #include "UserSettingParser.h"
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
+#include <algorithm>
 
 using namespace WallpaperEngine::Data::Parsers;
 
@@ -10,11 +11,28 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
     auto valueIt = data;
     std::optional<std::string> scriptSource = std::nullopt;
     std::optional<json> scriptPropsJson = std::nullopt;
+    std::optional<json> animJson = std::nullopt;
 
     if (data.is_object ()) {
 	const auto user = data.optional ("user");
 	const auto script = data.optional ("script");
-	valueIt = data.require ("value", "User setting must have a value");
+	const auto val = data.optional ("value");
+	const auto anim = data.optional ("animation");
+
+	if (anim.has_value () && anim->is_object ()) {
+	    animJson = *anim;
+	}
+
+	if (val.has_value ()) {
+	    valueIt = *val;
+	} else if (
+	    (script.has_value () && !script->is_null ()) || (user.has_value () && !user->is_null ())
+	    || animJson.has_value ()
+	) {
+	    valueIt = json ();
+	} else {
+	    valueIt = data.require ("value", "User setting must have a value");
+	}
 
 	if (script.has_value () && !script->is_null ()) {
 	    scriptSource = script->get<std::string> ();
@@ -74,6 +92,63 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
 
 	value->setProperties (std::move (scriptProps));
 	value->setScriptSource (scriptSource.value ());
+    }
+
+    if (animJson.has_value ()) {
+	TimelineAnimation anim;
+	const auto& a = animJson.value ();
+	const auto optsIt = a.find ("options");
+	if (optsIt != a.end () && optsIt->is_object ()) {
+	    const auto& opts = *optsIt;
+	    if (opts.contains ("name") && opts["name"].is_string ()) {
+		anim.name = opts["name"].get<std::string> ();
+	    }
+	    if (opts.contains ("mode") && opts["mode"].is_string ()) {
+		anim.mode = opts["mode"].get<std::string> ();
+	    }
+	    if (opts.contains ("fps") && opts["fps"].is_number ()) {
+		anim.fps = std::max (0.001f, opts["fps"].get<float> ());
+	    }
+	    if (opts.contains ("length") && opts["length"].is_number ()) {
+		anim.length = std::max (0.0f, opts["length"].get<float> ());
+	    }
+	    if (opts.contains ("startpaused") && opts["startpaused"].is_boolean ()) {
+		anim.playing = !opts["startpaused"].get<bool> ();
+	    }
+	}
+
+	const char* chanNames[4] = { "c0", "c1", "c2", "c3" };
+	for (int ci = 0; ci < 4; ci++) {
+	    const auto chIt = a.find (chanNames[ci]);
+	    if (chIt == a.end () || !chIt->is_array ()) {
+		break;
+	    }
+	    std::vector<TimelineKeyframe> keys;
+	    for (const auto& k : *chIt) {
+		if (!k.is_object ()) {
+		    continue;
+		}
+		TimelineKeyframe kf;
+		if (k.contains ("frame") && k["frame"].is_number ()) {
+		    kf.frame = k["frame"].get<float> ();
+		}
+		if (k.contains ("value") && k["value"].is_number ()) {
+		    kf.value = k["value"].get<float> ();
+		}
+		keys.push_back (kf);
+	    }
+	    std::sort (keys.begin (), keys.end (), [] (const TimelineKeyframe& lhs, const TimelineKeyframe& rhs) {
+		return lhs.frame < rhs.frame;
+	    });
+	    if (!keys.empty () && anim.length <= 0.0f) {
+		anim.length = keys.back ().frame;
+	    }
+	    anim.channels.push_back (std::move (keys));
+	}
+
+	if (!anim.channels.empty ()) {
+	    value->setTimelineAnimation (std::move (anim));
+	}
     }
 
     return value;

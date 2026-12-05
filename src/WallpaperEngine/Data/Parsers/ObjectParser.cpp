@@ -74,7 +74,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
     if (imageIt != it.end () && imageIt->is_string ()) {
 	return parseImage (it, project, std::move (basedata), *imageIt);
     } else if (soundIt != it.end () && soundIt->is_array ()) {
-	return parseSound (it, std::move (basedata));
+	return parseSound (it, project, std::move (basedata));
     } else if (hasParticle) {
 	return parseParticle (it, project, std::move (basedata));
     } else if (textIt != it.end ()) {
@@ -111,7 +111,7 @@ std::vector<int> ObjectParser::parseDependencies (const JSON& it) {
     return result;
 }
 
-SoundUniquePtr ObjectParser::parseSound (const JSON& it, ObjectData base) {
+SoundUniquePtr ObjectParser::parseSound (const JSON& it, const Project& project, ObjectData base) {
     const auto soundIt = it.require ("sound", "Object must have a sound");
     std::vector<std::string> sounds = {};
 
@@ -124,25 +124,77 @@ SoundUniquePtr ObjectParser::parseSound (const JSON& it, ObjectData base) {
 	SoundData {
 	    .playbackmode = it.optional<std::string> ("playbackmode"),
 	    .sounds = sounds,
+	    .startsilent = it.optional ("startsilent", false),
+	    .volume = it.user ("volume", project.properties, 1.0f),
+	    .minvolume = it.optional ("minvolume", 1.0f),
+	    .maxvolume = it.optional ("maxvolume", 1.0f),
+	    .mintime = it.optional ("mintime", 0.0f),
+	    .maxtime = it.optional ("maxtime", 0.0f),
 	}
     );
 }
 
 TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, ObjectData base) {
+    auto optString = [&] (const char* key, const std::string& def) -> std::string {
+	const auto found = it.find (key);
+	if (found != it.end () && found->is_string ()) {
+	    return found->get<std::string> ();
+	}
+	return def;
+    };
+    auto optBool = [&] (const char* key, bool def) -> bool {
+	const auto found = it.find (key);
+	if (found == it.end ()) {
+	    return def;
+	}
+	if (found->is_boolean ()) {
+	    return found->get<bool> ();
+	}
+	if (found->is_object () && found->contains ("value") && (*found)["value"].is_boolean ()) {
+	    return (*found)["value"].get<bool> ();
+	}
+	return def;
+    };
+    auto optInt = [&] (const char* key, int def) -> int {
+	const auto found = it.find (key);
+	if (found == it.end ()) {
+	    return def;
+	}
+	if (found->is_number ()) {
+	    return static_cast<int> (found->get<double> ());
+	}
+	if (found->is_object () && found->contains ("value") && (*found)["value"].is_number ()) {
+	    return static_cast<int> ((*found)["value"].get<double> ());
+	}
+	return def;
+    };
+
+    const std::string hAlign = optString ("horizontalalign", optString ("alignment", "center"));
+
     return std::make_unique<Text> (
 	std::move (base),
 	TextData {
 	    .text = it.user ("text", project.properties),
-	    .font = it.optional ("font", std::string ()),
+	    .font = optString ("font", ""),
 	    .pointSize = it.user ("pointsize", project.properties, 32.0f),
 	    .size = it.optional ("size", glm::vec2 (0.0f)),
 	    .scale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
+	    .angles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
 	    .color = it.color ("color", project.properties, Builders::ColorBuilder::White),
 	    .alpha = it.user ("alpha", project.properties, 1.0f),
 	    .visible = it.user ("visible", project.properties, true),
-	    .alignment = it.optional ("horizontalalign", it.optional ("alignment", std::string ("center"))),
-	    .verticalalign = it.optional ("verticalalign", std::string ("center")),
+	    .alignment = hAlign,
+	    .verticalalign = optString ("verticalalign", "center"),
+	    .anchor = optString ("anchor", "none"),
+	    .blockAlign = optString ("blockalign", "center"),
 	    .padding = it.optional ("padding", glm::vec2 (0.0f)),
+	    .opaqueBackground = optBool ("opaquebackground", false),
+	    .backgroundColor = it.color ("backgroundcolor", project.properties, Builders::ColorBuilder::Black),
+	    .limitWidth = optBool ("limitwidth", false),
+	    .maxWidth = it.user ("maxwidth", project.properties, 0.0f),
+	    .limitRows = optBool ("limitrows", false),
+	    .maxRows = optInt ("maxrows", 0),
+	    .limitUseEllipsis = optBool ("limituseellipsis", false),
 	}
     );
 }
@@ -166,6 +218,7 @@ ObjectParser::parseImage (const JSON& it, const Project& project, ObjectData bas
 	    .parallaxDepth = it.user ("parallaxDepth", properties, glm::vec2 (0.0f)),
 	    .colorBlendMode = it.user ("colorBlendMode", properties, 0),
 	    .brightness = it.user ("brightness", properties, 1.0f),
+	    .solid = it.optional ("solid", false),
 	    .model = ModelParser::load (project, image),
 	    .effects = effects.has_value () ? parseEffects (*effects, project) : std::vector<ImageEffectUniquePtr> {},
 	    .animationLayers = animationLayers.has_value () ? parseAnimationLayers (*animationLayers, project)
@@ -286,6 +339,8 @@ ImageAnimationLayerUniquePtr ObjectParser::parseAnimationLayer (const JSON& it, 
 
     return std::make_unique<ImageAnimationLayer> (ImageAnimationLayer {
 	.id = it.require<int> ("id", "Animation layer must have an id"),
+	.name = it.optional ("name", std::string ()),
+	.additive = it.optional ("additive", false),
 	.rate = it.user ("rate", properties, 1.0f),
 	.visible = it.user ("visible", properties, false),
 	.blend = it.user ("blend", properties, 1.0f),

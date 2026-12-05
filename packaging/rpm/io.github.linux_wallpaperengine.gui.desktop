@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Engine
+GenericName=Live Wallpaper Manager
+Comment=Manage and apply Steam Wallpaper Engine live wallpapers across monitors
+Exec=linux-wallpaperengine-gui
+Icon=io.github.linux_wallpaperengine.gui
+Terminal=false
+Categories=Utility;DesktopSettings;GTK;
+Keywords=wallpaper;steam;live;background;nitrogen;
+StartupNotify=true
+StartupWMClass=io.github.linux_wallpaperengine.gui

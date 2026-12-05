@@ -1,10 +1,10 @@
 #include "AudioStream.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <iostream>
-
-// maximum size of the queue to prevent reading too much data
 
 using namespace WallpaperEngine::Audio;
 
@@ -18,8 +18,27 @@ int audio_read_thread (void* arg) {
 	sLog.exception ("Cannot create mutex for audio playback waiting");
     }
 
-    while (ret >= 0 && stream->getAudioContext ().getApplicationContext ().state.general.keepRunning
+    while (!stream->isShuttingDown () && stream->getAudioContext ().getApplicationContext ().state.general.keepRunning
 	   && stream->isInitialized ()) {
+	if (stream->consumeSeekRequest ()) {
+	    stream->clearQueue ();
+	    if (stream->getBuffer () != nullptr) {
+		stream->getBuffer ()->clear ();
+	    }
+	    avformat_seek_file (
+		stream->getFormatContext (), stream->getAudioStream (), 0, 0, 0, AVSEEK_FLAG_BACKWARD
+	    );
+	    stream->setEOF (false);
+	    ret = 0;
+	}
+
+	if (stream->isEOF ()) {
+	    SDL_LockMutex (waitMutex);
+	    SDL_CondWaitTimeout (stream->getWaitCondition (), waitMutex, 20);
+	    SDL_UnlockMutex (waitMutex);
+	    continue;
+	}
+
 	// give the cpu some time to play the queued frames if there's enough info there
 	if (stream->getQueueSize () >= MAX_QUEUE_SIZE
 	    || (stream->getQueuePacketCount () > MIN_FRAMES
@@ -33,19 +52,31 @@ int audio_read_thread (void* arg) {
 	ret = av_read_frame (stream->getFormatContext (), packet);
 
 	if (ret == AVERROR_EOF) {
-	    // seek to the beginning of the file again
-	    avformat_seek_file (stream->getFormatContext (), stream->getAudioStream (), 0, 0, 0, ~AVSEEK_FLAG_FRAME);
-	    avcodec_flush_buffers (stream->getContext ());
-
-	    // ensure the thread is not killed if audio has to be looped
 	    if (stream->isRepeat ()) {
+		if (stream->getBuffer () != nullptr) {
+		    stream->getBuffer ()->clear ();
+		}
+		avformat_seek_file (
+		    stream->getFormatContext (), stream->getAudioStream (), 0, 0, 0, AVSEEK_FLAG_BACKWARD
+		);
 		ret = 0;
+		continue;
 	    }
 
+	    stream->setEOF (true);
+	    if (stream->getQueuePacketCount () == 0) {
+		SDL_CondBroadcast (stream->getWaitCondition ());
+	    }
 	    continue;
 	}
 
-	// TODO: PROPERLY IMPLEMENT THIS
+	if (ret < 0) {
+	    SDL_LockMutex (waitMutex);
+	    SDL_CondWaitTimeout (stream->getWaitCondition (), waitMutex, 10);
+	    SDL_UnlockMutex (waitMutex);
+	    continue;
+	}
+
 	if (packet->stream_index == stream->getAudioStream ()) {
 	    stream->queuePacket (packet);
 	} else {
@@ -53,7 +84,7 @@ int audio_read_thread (void* arg) {
 	}
     }
 
-    // stop the audio too just in case
+    av_packet_free (&packet);
     SDL_DestroyMutex (waitMutex);
 
     return 0;
@@ -73,8 +104,8 @@ static int audio_read_data_callback (void* streamarg, uint8_t* buffer, int buffe
 	return AVERROR_INVALIDDATA;
     }
 
-    // return read bytes only
-    return stream->getBuffer ()->gcount ();
+    const auto readBytes = static_cast<int> (stream->getBuffer ()->gcount ());
+    return readBytes == 0 ? AVERROR_EOF : readBytes;
 }
 
 int64_t audio_seek_data_callback (void* streamarg, int64_t offset, int whence) {
@@ -88,7 +119,7 @@ int64_t audio_seek_data_callback (void* streamarg, int64_t offset, int whence) {
 	stream->getBuffer ()->seekg (0, std::ios_base::end);
 	const auto end = stream->getBuffer ()->tellg ();
 	stream->getBuffer ()->seekg (current, std::ios_base::beg);
-	return end;
+	return static_cast<int64_t> (end);
     }
 
     switch (whence) {
@@ -101,9 +132,15 @@ int64_t audio_seek_data_callback (void* streamarg, int64_t offset, int whence) {
 	case SEEK_END:
 	    stream->getBuffer ()->seekg (offset, std::ios_base::end);
 	    break;
+	default:
+	    return -1;
     }
 
-    return 0;
+    if (stream->getBuffer ()->fail ()) {
+	return -1;
+    }
+
+    return static_cast<int64_t> (stream->getBuffer ()->tellg ());
 }
 
 AudioStream::AudioStream (AudioContext& context, const std::string& filename) : m_audioContext (context) {
@@ -140,19 +177,37 @@ AudioStream::AudioStream (AudioContext& audioContext, AVCodecContext* context) :
 }
 
 AudioStream::~AudioStream () {
-    // stop the audio
-    this->stop ();
+    // signal permanent shutdown to read thread and decode loop
+    this->m_shutdown.store (true);
+    this->m_playing.store (false);
+    this->m_initialized.store (false);
+
+    if (this->m_queue != nullptr) {
+	if (this->m_queue->wait != nullptr) {
+	    SDL_CondBroadcast (this->m_queue->wait);
+	}
+	if (this->m_queue->cond != nullptr) {
+	    SDL_CondBroadcast (this->m_queue->cond);
+	}
+    }
 
     if (this->m_audioThread != nullptr) {
 	// wait for the thread to finish
 	SDL_WaitThread (this->m_audioThread, nullptr);
+	this->m_audioThread = nullptr;
     }
 
-    this->m_audioThread = nullptr;
-
     if (this->m_queue != nullptr) {
-	// wait for the audio buffers to be done
-	SDL_CondWait (this->m_queue->wait, this->m_queue->mutex);
+	this->clearQueue ();
+	if (this->m_queue->mutex != nullptr) {
+	    SDL_DestroyMutex (this->m_queue->mutex);
+	}
+	if (this->m_queue->cond != nullptr) {
+	    SDL_DestroyCond (this->m_queue->cond);
+	}
+	if (this->m_queue->wait != nullptr) {
+	    SDL_DestroyCond (this->m_queue->wait);
+	}
     }
 
     if (this->m_swrctx != nullptr && swr_is_initialized (this->m_swrctx) == true) {
@@ -177,9 +232,14 @@ AudioStream::~AudioStream () {
     }
 
     delete this->m_queue;
+    this->m_queue = nullptr;
 
     if (this->m_formatContext != nullptr) {
-	avformat_free_context (this->m_formatContext);
+	if (this->m_buffer != nullptr && this->m_formatContext->pb != nullptr) {
+	    av_freep (&this->m_formatContext->pb->buffer);
+	    avio_context_free (&this->m_formatContext->pb);
+	}
+	avformat_close_input (&this->m_formatContext);
     }
 
     if (this->m_context != nullptr) {
@@ -189,10 +249,10 @@ AudioStream::~AudioStream () {
 
 void AudioStream::loadCustomContent (const char* filename) {
     if (avformat_open_input (&this->m_formatContext, filename, nullptr, nullptr) != 0) {
-	sLog.exception ("Cannot open audio file: ", filename);
+	sLog.exception ("Cannot open audio file: ", filename ? filename : "<memory>");
     }
     if (avformat_find_stream_info (this->m_formatContext, nullptr) < 0) {
-	sLog.exception ("Cannot determine file format: ", filename);
+	sLog.exception ("Cannot determine file format: ", filename ? filename : "<memory>");
     }
 
     // find the audio stream
@@ -204,7 +264,7 @@ void AudioStream::loadCustomContent (const char* filename) {
     }
 
     if (this->m_audioStream == NO_AUDIO_STREAM) {
-	sLog.exception ("Cannot find an audio stream in file ", filename);
+	sLog.exception ("Cannot find an audio stream in file ", filename ? filename : "<memory>");
     }
 
     // get the decoder for it and alloc the required context
@@ -212,10 +272,10 @@ void AudioStream::loadCustomContent (const char* filename) {
 	= avcodec_find_decoder (this->m_formatContext->streams[this->m_audioStream]->codecpar->codec_id);
 
     if (aCodec == nullptr) {
-	sLog.exception ("Cannot initialize audio decoder for file: ", filename);
+	sLog.exception ("Cannot initialize audio decoder for file: ", filename ? filename : "<memory>");
     }
 
-    // alocate context
+    // allocate context
     AVCodecContext* avCodecContext = avcodec_alloc_context3 (aCodec);
 
     if (avcodec_parameters_to_context (avCodecContext, this->m_formatContext->streams[this->m_audioStream]->codecpar)
@@ -233,7 +293,7 @@ void AudioStream::loadCustomContent (const char* filename) {
     this->initialize ();
 
     // initialize an SDL thread to read the file
-    this->m_audioThread = SDL_CreateThread (audio_read_thread, filename, this);
+    this->m_audioThread = SDL_CreateThread (audio_read_thread, filename ? filename : "audio_stream", this);
 }
 
 void AudioStream::initialize () {
@@ -317,7 +377,7 @@ void AudioStream::initialize () {
 	sLog.exception ("Could not allocate AVPacket.\n");
     }
 
-    this->m_initialized = true;
+    this->m_initialized.store (true);
 }
 
 void AudioStream::queuePacket (AVPacket* pkt) {
@@ -325,7 +385,6 @@ void AudioStream::queuePacket (AVPacket* pkt) {
     AVPacket* clone = av_packet_alloc ();
 
     if (clone == nullptr) {
-	av_packet_unref (clone);
 	return;
     }
 
@@ -336,7 +395,7 @@ void AudioStream::queuePacket (AVPacket* pkt) {
     SDL_UnlockMutex (this->m_queue->mutex);
 
     if (!gotQueued) {
-	av_packet_free (&pkt);
+	av_packet_free (&clone);
     }
 }
 
@@ -367,12 +426,44 @@ bool AudioStream::doQueue (AVPacket* pkt) {
     return true;
 }
 
+bool AudioStream::tryDequeuePacket () {
+    MyAVPacketList entry {};
+
+    SDL_LockMutex (this->m_queue->mutex);
+
+#if FF_API_FIFO_OLD_API
+    int ret = -1;
+
+    if (av_fifo_size (this->m_queue->packetList) >= static_cast<int> (sizeof (entry))) {
+	ret = av_fifo_generic_read (this->m_queue->packetList, &entry, sizeof (entry), nullptr);
+    }
+#else
+    const int ret = av_fifo_read (this->m_queue->packetList, &entry, 1);
+#endif
+
+    if (ret >= 0) {
+	this->m_queue->nb_packets--;
+	this->m_queue->size -= entry.packet->size + sizeof (entry);
+	this->m_queue->duration -= entry.packet->duration;
+
+	// move the reference and free the old one
+	av_packet_move_ref (this->m_decodePacket, entry.packet);
+	av_packet_free (&entry.packet);
+	SDL_CondSignal (this->m_queue->wait);
+	SDL_UnlockMutex (this->m_queue->mutex);
+	return true;
+    }
+
+    SDL_UnlockMutex (this->m_queue->mutex);
+    return false;
+}
+
 void AudioStream::dequeuePacket () {
     MyAVPacketList entry {};
 
     SDL_LockMutex (this->m_queue->mutex);
 
-    while (this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
+    while (!this->m_shutdown.load () && this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
 #if FF_API_FIFO_OLD_API
 	int ret = -1;
 
@@ -395,9 +486,46 @@ void AudioStream::dequeuePacket () {
 	    break;
 	}
 
-	// make the thread wait if nothing was available
-	SDL_CondWait (this->m_queue->cond, this->m_queue->mutex);
+	if (this->m_eof.load () || !this->m_playing.load ()) {
+	    break;
+	}
+
+	// wait bounded so shutdown/EOF cannot deadlock
+	SDL_CondWaitTimeout (this->m_queue->cond, this->m_queue->mutex, 10);
     }
+
+    SDL_UnlockMutex (this->m_queue->mutex);
+}
+
+void AudioStream::clearQueue () {
+    if (this->m_queue == nullptr || this->m_queue->mutex == nullptr || this->m_queue->packetList == nullptr) {
+	return;
+    }
+
+    SDL_LockMutex (this->m_queue->mutex);
+
+    MyAVPacketList entry {};
+    while (true) {
+#if FF_API_FIFO_OLD_API
+	if (av_fifo_size (this->m_queue->packetList) < static_cast<int> (sizeof (entry))) {
+	    break;
+	}
+	if (av_fifo_generic_read (this->m_queue->packetList, &entry, sizeof (entry), nullptr) < 0) {
+	    break;
+	}
+#else
+	if (av_fifo_read (this->m_queue->packetList, &entry, 1) < 0) {
+	    break;
+	}
+#endif
+	if (entry.packet != nullptr) {
+	    av_packet_free (&entry.packet);
+	}
+    }
+
+    this->m_queue->nb_packets = 0;
+    this->m_queue->size = 0;
+    this->m_queue->duration = 0;
 
     SDL_UnlockMutex (this->m_queue->mutex);
 }
@@ -408,41 +536,188 @@ AVFormatContext* AudioStream::getFormatContext () const { return this->m_formatC
 
 int AudioStream::getAudioStream () const { return this->m_audioStream; }
 
-bool AudioStream::isInitialized () const { return this->m_initialized; }
+bool AudioStream::isInitialized () const { return this->m_initialized.load (); }
 
-void AudioStream::setRepeat (const bool newRepeat) { this->m_repeat = newRepeat; }
+void AudioStream::setRepeat (const bool newRepeat) { this->m_repeat.store (newRepeat); }
 
-bool AudioStream::isRepeat () const { return this->m_repeat; }
+bool AudioStream::isRepeat () const { return this->m_repeat.load (); }
+
+void AudioStream::play () {
+    if (!this->isInitialized () || this->m_shutdown.load ()) {
+	return;
+    }
+
+    if (this->m_eof.load () || this->m_seekRequested.load ()) {
+	this->m_seekRequested.store (true);
+	this->m_flushCodec.store (true);
+	this->m_eof.store (false);
+    }
+
+    this->m_playing.store (true);
+
+    if (this->m_queue != nullptr && this->m_queue->wait != nullptr) {
+	SDL_CondBroadcast (this->m_queue->wait);
+    }
+}
+
+void AudioStream::pause () { this->m_playing.store (false); }
+
+void AudioStream::stop () {
+    this->m_playing.store (false);
+    this->m_seekRequested.store (true);
+    this->m_flushCodec.store (true);
+    this->m_eof.store (false);
+
+    if (this->m_queue != nullptr) {
+	if (this->m_queue->wait != nullptr) {
+	    SDL_CondBroadcast (this->m_queue->wait);
+	}
+	if (this->m_queue->cond != nullptr) {
+	    SDL_CondBroadcast (this->m_queue->cond);
+	}
+    }
+}
+
+bool AudioStream::isPlaying () const {
+    if (!this->m_playing.load () || !this->m_initialized.load ()) {
+	return false;
+    }
+
+    if (this->m_eof.load () && !this->m_seekRequested.load () && this->isQueueEmpty () && this->m_audioPktSize <= 0) {
+	return false;
+    }
+
+    return true;
+}
+
+void AudioStream::setVolume (const float volume) { this->m_volume.store (std::clamp (volume, 0.0f, 1.0f)); }
+
+float AudioStream::getVolume () const { return this->m_volume.load (); }
+
+bool AudioStream::isShuttingDown () const { return this->m_shutdown.load (); }
+
+bool AudioStream::isEOF () const { return this->m_eof.load (); }
+
+void AudioStream::setEOF (const bool eof) { this->m_eof.store (eof); }
+
+bool AudioStream::consumeSeekRequest () { return this->m_seekRequested.exchange (false); }
 
 ReadStreamSharedPtr& AudioStream::getBuffer () { return this->m_buffer; }
 
 SDL_cond* AudioStream::getWaitCondition () const { return this->m_queue->wait; }
 
-size_t AudioStream::getQueueSize () const { return this->m_queue->size; }
+size_t AudioStream::getQueueSize () const {
+    if (this->m_queue == nullptr || this->m_queue->mutex == nullptr) {
+	return 0;
+    }
+    SDL_LockMutex (this->m_queue->mutex);
+    const size_t s = this->m_queue->size;
+    SDL_UnlockMutex (this->m_queue->mutex);
+    return s;
+}
 
-int AudioStream::getQueuePacketCount () const { return this->m_queue->nb_packets; }
+int AudioStream::getQueuePacketCount () const {
+    if (this->m_queue == nullptr || this->m_queue->mutex == nullptr) {
+	return 0;
+    }
+    SDL_LockMutex (this->m_queue->mutex);
+    const int count = this->m_queue->nb_packets;
+    SDL_UnlockMutex (this->m_queue->mutex);
+    return count;
+}
 
 AVRational AudioStream::getTimeBase () const {
     if (this->m_audioStream == NO_AUDIO_STREAM) {
-	return { 0, 0 };
+	return { 0, 1 };
     }
 
     return this->m_formatContext->streams[this->m_audioStream]->time_base;
 }
 
-int64_t AudioStream::getQueueDuration () const { return this->m_queue->duration; }
+int64_t AudioStream::getQueueDuration () const {
+    if (this->m_queue == nullptr || this->m_queue->mutex == nullptr) {
+	return 0;
+    }
+    SDL_LockMutex (this->m_queue->mutex);
+    const int64_t dur = this->m_queue->duration;
+    SDL_UnlockMutex (this->m_queue->mutex);
+    return dur;
+}
 
-bool AudioStream::isQueueEmpty () const { return this->m_queue->nb_packets == 0; }
+bool AudioStream::isQueueEmpty () const {
+    if (this->m_queue == nullptr || this->m_queue->mutex == nullptr) {
+	return true;
+    }
+    SDL_LockMutex (this->m_queue->mutex);
+    const bool empty = this->m_queue->nb_packets == 0;
+    SDL_UnlockMutex (this->m_queue->mutex);
+    return empty;
+}
 
 SDL_mutex* AudioStream::getMutex () const { return this->m_queue->mutex; }
 
-void AudioStream::stop () {
-    if (!this->isInitialized ()) {
+int AudioStream::fillSilence (uint8_t* audioBuffer, const int bufferSize) const {
+    const int silenceSize = std::min (bufferSize, 1024);
+    if (silenceSize <= 0) {
+	return 0;
+    }
+    const uint8_t fill = (this->m_audioContext.getFormat () == AV_SAMPLE_FMT_U8) ? 0x80 : 0x00;
+    memset (audioBuffer, fill, static_cast<size_t> (silenceSize));
+    return silenceSize;
+}
+
+void AudioStream::applyVolume (uint8_t* audioBuffer, const int dataSize) const {
+    const float vol = this->m_volume.load ();
+    if (vol >= 0.9999f || dataSize <= 0) {
 	return;
     }
 
-    // stop the threads running
-    this->m_initialized = false;
+    const AVSampleFormat fmt = this->m_audioContext.getFormat ();
+    if (vol <= 0.0f) {
+	const uint8_t fill = (fmt == AV_SAMPLE_FMT_U8) ? 0x80 : 0x00;
+	memset (audioBuffer, fill, static_cast<size_t> (dataSize));
+	return;
+    }
+
+    switch (fmt) {
+	case AV_SAMPLE_FMT_FLT: {
+	    auto* samples = reinterpret_cast<float*> (audioBuffer);
+	    const int count = dataSize / static_cast<int> (sizeof (float));
+	    for (int i = 0; i < count; ++i) {
+		samples[i] *= vol;
+	    }
+	    break;
+	}
+	case AV_SAMPLE_FMT_S16: {
+	    auto* samples = reinterpret_cast<int16_t*> (audioBuffer);
+	    const int count = dataSize / static_cast<int> (sizeof (int16_t));
+	    for (int i = 0; i < count; ++i) {
+		samples[i] = static_cast<int16_t> (std::clamp (samples[i] * vol, -32768.0f, 32767.0f));
+	    }
+	    break;
+	}
+	case AV_SAMPLE_FMT_S32: {
+	    auto* samples = reinterpret_cast<int32_t*> (audioBuffer);
+	    const int count = dataSize / static_cast<int> (sizeof (int32_t));
+	    for (int i = 0; i < count; ++i) {
+		const double scaled = static_cast<double> (samples[i]) * static_cast<double> (vol);
+		samples[i] = static_cast<int32_t> (
+		    std::clamp (scaled, static_cast<double> (INT32_MIN), static_cast<double> (INT32_MAX))
+		);
+	    }
+	    break;
+	}
+	case AV_SAMPLE_FMT_U8: {
+	    const int count = dataSize;
+	    for (int i = 0; i < count; ++i) {
+		const float centered = (static_cast<float> (audioBuffer[i]) - 128.0f) * vol + 128.0f;
+		audioBuffer[i] = static_cast<uint8_t> (std::clamp (centered, 0.0f, 255.0f));
+	    }
+	    break;
+	}
+	default:
+	    break;
+    }
 }
 
 int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
@@ -489,7 +764,7 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
 
     out_nb_channels = av_get_channel_layout_nb_channels (out_channel_layout);
 #else
-    out_nb_channels = this->getContext ()->ch_layout.nb_channels;
+    out_nb_channels = this->m_audioContext.getChannels ();
 #endif
     ret = av_samples_alloc_array_and_samples (
 	&resampled_data, &out_linesize, out_nb_channels, out_nb_samples, this->m_audioContext.getFormat (), 0
@@ -509,6 +784,8 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
     // check output samples number was correctly retrieved
     if (out_nb_samples <= 0) {
 	sLog.error ("av_rescale_rnd error");
+	av_freep (&resampled_data[0]);
+	av_freep (&resampled_data);
 	return -1;
     }
 
@@ -524,6 +801,7 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
 	// check samples buffer correctly allocated
 	if (ret < 0) {
 	    sLog.error ("av_samples_alloc failed.");
+	    av_freep (&resampled_data);
 	    return -1;
 	}
 
@@ -539,6 +817,8 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
     // check audio conversion was successful
     if (ret < 0) {
 	sLog.error ("swr_convert_error.");
+	av_freep (&resampled_data[0]);
+	av_freep (&resampled_data);
 	return -1;
     }
 
@@ -549,11 +829,14 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
     // check audio buffer size
     if (resampled_data_size < 0) {
 	sLog.error ("av_samples_get_buffer_size error.");
+	av_freep (&resampled_data[0]);
+	av_freep (&resampled_data);
 	return -1;
     }
 
+    const int copied = std::min (resampled_data_size, out_size);
     // copy the resampled data to the output buffer up to out_size bytes
-    memcpy (out_buf, resampled_data[0], std::min (resampled_data_size, out_size));
+    memcpy (out_buf, resampled_data[0], static_cast<size_t> (copied));
 
     // memory cleanup
     if (resampled_data) {
@@ -563,15 +846,27 @@ int AudioStream::resampleAudio (uint8_t* out_buf, const int out_size) {
 
     av_freep (&resampled_data);
 
-    return resampled_data_size;
+    return copied;
 }
 
 int AudioStream::decodeFrame (uint8_t* audioBuffer, const int bufferSize) {
-    static int audio_pkt_size = 0;
+    if (this->m_flushCodec.exchange (false)) {
+	if (this->m_decodePacket->data) {
+	    av_packet_unref (this->m_decodePacket);
+	}
+	this->m_audioPktSize = 0;
+	if (this->m_context != nullptr) {
+	    avcodec_flush_buffers (this->m_context);
+	}
+    }
 
-    // block until there's any data in the buffers
-    while (this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
-	while (audio_pkt_size > 0 && this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
+    if (!this->m_playing.load () || !this->m_initialized.load () || this->m_shutdown.load ()) {
+	return this->fillSilence (audioBuffer, bufferSize);
+    }
+
+    while (!this->m_shutdown.load () && this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
+	while (this->m_audioPktSize > 0 && !this->m_shutdown.load ()
+	       && this->m_audioContext.getApplicationContext ().state.general.keepRunning) {
 	    int got_frame = 0;
 	    int ret = avcodec_receive_frame (this->getContext (), this->m_decodeFrame);
 
@@ -585,27 +880,26 @@ int AudioStream::decodeFrame (uint8_t* audioBuffer, const int bufferSize) {
 		ret = avcodec_send_packet (this->getContext (), this->m_decodePacket);
 	    }
 	    if (ret < 0 && ret != AVERROR (EAGAIN)) {
-		return -1;
+		this->m_audioPktSize = 0;
+		return this->fillSilence (audioBuffer, bufferSize);
 	    }
 
 	    if (this->m_decodePacket->size < 0) {
-		// if error, skip frame
-		audio_pkt_size = 0;
+		this->m_audioPktSize = 0;
 		break;
 	    }
 
-	    audio_pkt_size -= this->m_decodePacket->size;
+	    this->m_audioPktSize -= this->m_decodePacket->size;
 	    int data_size = 0;
 
 	    if (got_frame) {
-		// audio resampling
 		data_size = this->resampleAudio (audioBuffer, bufferSize);
 	    }
 	    if (data_size <= 0) {
-		// no data found, keep waiting
 		continue;
 	    }
-	    // some data was found
+
+	    this->applyVolume (audioBuffer, data_size);
 	    return data_size;
 	}
 
@@ -613,12 +907,19 @@ int AudioStream::decodeFrame (uint8_t* audioBuffer, const int bufferSize) {
 	    av_packet_unref (this->m_decodePacket);
 	}
 
-	this->dequeuePacket ();
+	if (!this->tryDequeuePacket ()) {
+	    if (this->m_eof.load () && !this->m_seekRequested.load ()) {
+		this->m_playing.store (false);
+	    } else if (this->m_queue != nullptr && this->m_queue->wait != nullptr) {
+		SDL_CondSignal (this->m_queue->wait);
+	    }
+	    return this->fillSilence (audioBuffer, bufferSize);
+	}
 
-	audio_pkt_size = this->m_decodePacket->size;
+	this->m_audioPktSize = this->m_decodePacket->size;
     }
 
-    return 0;
+    return this->fillSilence (audioBuffer, bufferSize);
 }
 
 AudioContext& AudioStream::getAudioContext () const { return this->m_audioContext; }

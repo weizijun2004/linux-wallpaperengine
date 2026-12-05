@@ -5,18 +5,20 @@
 using namespace WallpaperEngine::Media;
 
 MediaSource::MediaSource (std::chrono::milliseconds updateInterval) :
-    m_aliveFlag (std::make_unique<bool> (true)), m_mediaInfo (
-						     {
-							 .playbackState = PlaybackState::Stopped,
-							 .title = "",
-							 .artist = "",
-							 .url = std::nullopt,
-							 .duration = 0.0f,
-							 .position = 0.0f,
-							 .available = false,
-						     }
-						 ),
-    m_updateInterval (updateInterval) { }
+    m_aliveFlag (std::make_shared<bool> (true)),
+    m_mediaInfo (
+	{
+	    .playbackState = PlaybackState::Stopped,
+	    .title = "",
+	    .artist = "",
+	    .album = "",
+	    .url = std::nullopt,
+	    .duration = 0.0,
+	    .position = 0.0,
+	    .available = false,
+	}
+    ),
+    m_updateInterval (updateInterval), m_nextUpdate (std::chrono::steady_clock::now () + updateInterval) { }
 
 MediaSource::~MediaSource () {
     if (this->m_aliveFlag) {
@@ -28,10 +30,12 @@ MediaSource::~MediaSource () {
 }
 
 void MediaSource::update () {
-    if (std::chrono::steady_clock::now () <= m_nextUpdate) {
+    const auto now = std::chrono::steady_clock::now ();
+    if (now <= m_nextUpdate) {
 	return;
     }
 
+    m_nextUpdate = now + m_updateInterval;
     this->performUpdate ();
 }
 

@@ -1,6 +1,7 @@
 #include "CParticle.h"
 
 #include "WallpaperEngine/Data/Model/Property.h"
+#include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Maths.h"
 #include "WallpaperEngine/Render/Utils/NoiseUtils.h"
@@ -45,6 +46,8 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
 		m_useTrailRenderer = true;
 		m_trailLength = renderer.length;
 		m_ropeSegments = std::max (2, static_cast<int> (renderer.segments));
+		m_ropeFadeAlpha = renderer.fadeAlpha;
+		m_ropeFadeSize = renderer.fadeSize;
 	    }
 	} else if (renderer.name == "spritetrail") {
 	    // spritetrail uses genericparticle with TRAILRENDERER combo
@@ -55,8 +58,9 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
 	}
     }
 
-    // Apply count instance override to particle pool size
-    float countMultiplier = particle.instanceOverride.count->value->getFloat ();
+    // Apply count instance override to particle pool size (only when enabled)
+    const bool overrideEnabled = !particle.instanceOverride.enabled || particle.instanceOverride.enabled->value->getBool ();
+    float countMultiplier = overrideEnabled ? particle.instanceOverride.count->value->getFloat () : 1.0f;
     uint32_t adjustedMaxCount = static_cast<uint32_t> (particle.maxCount * countMultiplier);
 
     // Use wallpaper's specified count, or default if maxCount is 0
@@ -66,9 +70,10 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
 
     // Calculate buffer sizes based on renderer type
     if (m_useRopeRenderer) {
-	// Rope: connects N particles with (N-1) segments, each subdivided into sub-segments
 	const int subdivision = std::max (1, m_ropeSubdivision);
-	const int maxSubSegments = std::max (1, static_cast<int> (m_maxParticles - 1)) * subdivision;
+	const int maxSubSegments = m_useTrailRenderer
+	    ? std::max (1, static_cast<int> (m_maxParticles) * std::max (1, m_ropeSegments) * subdivision)
+	    : std::max (1, static_cast<int> (m_maxParticles - 1)) * subdivision;
 	m_vertices.resize (maxSubSegments * 4 * ROPE_FLOATS_PER_VERTEX);
 	m_indices.resize (maxSubSegments * 6);
     } else {
@@ -109,11 +114,7 @@ void CParticle::setup () {
     // but particle origins are in screen space where (0,0) is top-left
     m_lastScreenWidth = getScene ().getCamera ().getWidth ();
     m_lastScreenHeight = getScene ().getCamera ().getHeight ();
-
-    glm::vec3 origin = m_particle.origin->value->getVec3 ();
-    origin.x -= m_lastScreenWidth / 2.0f;
-    origin.y = m_lastScreenHeight / 2.0f - origin.y;
-    m_transformedOrigin = origin;
+    updateResolvedTransform ();
 
     // Load particle material constants
     if (m_particle.material && m_particle.material->material && !m_particle.material->material->passes.empty ()) {
@@ -148,8 +149,8 @@ void CParticle::setup () {
     for (const auto& cp : m_particle.controlPoints) {
 	if (cp.id >= 0 && cp.id < 8) {
 	    m_controlPoints[cp.id].offset = cp.offset;
-	    // Link to mouse if either flags bit 0 is set
-	    m_controlPoints[cp.id].linkMouse = (cp.flags & 1) != 0;
+	    // Link to mouse if flags bit 0 or lockToPointer is set
+	    m_controlPoints[cp.id].linkMouse = ((cp.flags & 1) != 0) || cp.lockToPointer;
 	    m_controlPoints[cp.id].worldSpace = (cp.flags & 2) != 0;
 
 	    // Initialize position to offset for non-mouse-linked control points
@@ -166,7 +167,139 @@ void CParticle::setup () {
 	}
     }
 
+    setupChildren ();
     m_initialized = true;
+
+    // Pre-warm simulation if startTime is configured (capped to avoid long stalls)
+    if (m_particle.startTime > 0) {
+	const float prewarmTotal = std::min (static_cast<float> (m_particle.startTime), 5.0f);
+	constexpr float step = 0.1f;
+	for (float t = 0.0f; t < prewarmTotal; t += step) {
+	    update (step);
+	}
+    }
+}
+
+void CParticle::setupChildren () {
+    if (m_particle.children.empty ()) {
+	return;
+    }
+
+    const auto& project = getScene ().getScene ().project;
+    int childIdx = 0;
+    for (const auto& child : m_particle.children) {
+	if (child.particleFile.empty ()) {
+	    continue;
+	}
+	try {
+	    WallpaperEngine::Data::JSON::JSON childJson = {
+		{ "id", -(m_particle.id * 100 + (++childIdx)) },
+		{ "name", child.name.empty () ? (m_particle.name + "_child_" + std::to_string (childIdx)) : child.name },
+		{ "particle", child.particleFile },
+		{ "origin",
+		  std::to_string (child.origin.x) + " " + std::to_string (child.origin.y) + " "
+		      + std::to_string (child.origin.z) },
+		{ "scale",
+		  std::to_string (child.scale.x) + " " + std::to_string (child.scale.y) + " "
+		      + std::to_string (child.scale.z) },
+		{ "angles",
+		  std::to_string (child.angles.x) + " " + std::to_string (child.angles.y) + " "
+		      + std::to_string (child.angles.z) },
+		{ "parent", m_particle.id },
+		{ "visible", true },
+	    };
+
+	    auto parsedObj = WallpaperEngine::Data::Parsers::ObjectParser::parse (childJson, project);
+	    if (!parsedObj || !parsedObj->is<Particle> ()) {
+		continue;
+	    }
+	    const auto* childParticleData = parsedObj->as<Particle> ();
+	    if (childParticleData->material == nullptr || childParticleData->material->material == nullptr) {
+		continue;
+	    }
+	    auto childRender = std::make_unique<CParticle> (getScene (), *childParticleData);
+	    childRender->setup ();
+	    m_childObjects.push_back (std::move (parsedObj));
+	    m_childParticles.push_back (std::move (childRender));
+	} catch (const std::exception& e) {
+	    sLog.debug ("Skipping child particle '", child.particleFile, "': ", e.what ());
+	}
+    }
+}
+
+void CParticle::updateResolvedTransform () {
+    const float screenWidth = static_cast<float> (getScene ().getWidth ());
+    const float screenHeight = static_cast<float> (getScene ().getHeight ());
+
+    glm::vec3 origin = m_particle.origin->value->getVec3 ();
+    glm::vec3 scale = m_particle.scale->value->getVec3 ();
+    glm::vec3 angles = m_particle.angles->value->getVec3 ();
+
+    // Walk parent hierarchy up to 32 levels
+    std::vector<const Object*> chain;
+    std::optional<int> parentId = m_particle.parent;
+    for (int depth = 0; depth < 32 && parentId.has_value (); depth++) {
+	const CObject* parentObj = getScene ().getObject (parentId.value ());
+	if (parentObj == nullptr) {
+	    break;
+	}
+	const Object& pObj = parentObj->getObject ();
+	chain.push_back (&pObj);
+	parentId = pObj.parent;
+    }
+
+    if (!chain.empty ()) {
+	glm::vec3 accOrigin (0.0f);
+	glm::vec3 accScale (1.0f);
+	float accAngleZ = 0.0f;
+
+	for (auto it = chain.rbegin (); it != chain.rend (); ++it) {
+	    const Object& pObj = **it;
+	    glm::vec3 pOrigin = pObj.origin ? pObj.origin->value->getVec3 () : glm::vec3 (0.0f);
+	    glm::vec3 pScale (1.0f);
+	    float pAngleZ = 0.0f;
+	    if (pObj.is<Image> ()) {
+		const auto* img = pObj.as<Image> ();
+		pScale = img->scale->value->getVec3 ();
+		pAngleZ = img->angles->value->getVec3 ().z;
+	    } else if (pObj.is<Particle> ()) {
+		const auto* pt = pObj.as<Particle> ();
+		pScale = pt->scale->value->getVec3 ();
+		pAngleZ = pt->angles->value->getVec3 ().z;
+	    } else {
+		if (pObj.groupScale) {
+		    pScale = pObj.groupScale->value->getVec3 ();
+		}
+		if (pObj.groupAngles) {
+		    pAngleZ = pObj.groupAngles->value->getVec3 ().z;
+		}
+	    }
+
+	    const float c = std::cos (accAngleZ);
+	    const float s = std::sin (accAngleZ);
+	    const glm::vec2 scaled { pOrigin.x * accScale.x, pOrigin.y * accScale.y };
+	    accOrigin.x += scaled.x * c - scaled.y * s;
+	    accOrigin.y += scaled.x * s + scaled.y * c;
+	    accOrigin.z += pOrigin.z * accScale.z;
+	    accScale *= pScale;
+	    accAngleZ += pAngleZ;
+	}
+
+	const float c = std::cos (accAngleZ);
+	const float s = std::sin (accAngleZ);
+	const glm::vec2 scaled { origin.x * accScale.x, origin.y * accScale.y };
+	origin.x = accOrigin.x + (scaled.x * c - scaled.y * s);
+	origin.y = accOrigin.y + (scaled.x * s + scaled.y * c);
+	origin.z = accOrigin.z + origin.z * accScale.z;
+	scale *= accScale;
+	angles.z += accAngleZ;
+    }
+
+    origin.x -= screenWidth / 2.0f;
+    origin.y = screenHeight / 2.0f - origin.y;
+    m_transformedOrigin = origin;
+    m_resolvedScale = scale;
+    m_resolvedAngles = angles;
 }
 
 void CParticle::render () {
@@ -201,25 +334,28 @@ void CParticle::render () {
     // Render particles
     if (m_particleCount > 0 && m_particle.material) {
 	if (m_useRopeRenderer) {
-	    renderRope ();
+	    if (m_useTrailRenderer) {
+		renderRopeTrails ();
+	    } else {
+		renderRope ();
+	    }
 	} else {
 	    renderSprites ();
 	}
     }
+
+    for (auto& child : m_childParticles) {
+	child->render ();
+    }
 }
 
 void CParticle::update (float dt) {
-    // Detect resolution changes and recalculate transformed origin
+    // Recalculate transformed origin & parent hierarchy every frame
     float screenWidth = static_cast<float> (getScene ().getWidth ());
     float screenHeight = static_cast<float> (getScene ().getHeight ());
+    updateResolvedTransform ();
 
     if (screenWidth != m_lastScreenWidth || screenHeight != m_lastScreenHeight) {
-	// Resolution changed - recalculate transformed origin
-	glm::vec3 origin = m_particle.origin->value->getVec3 ();
-	origin.x -= screenWidth / 2.0f;
-	origin.y = screenHeight / 2.0f - origin.y;
-	m_transformedOrigin = origin;
-
 	// Update world-space control points that aren't mouse-linked
 	for (size_t i = 0; i < m_controlPoints.size (); i++) {
 	    auto& cp = m_controlPoints[i];
@@ -268,6 +404,30 @@ void CParticle::update (float dt) {
     // Apply operators to living particles (including alphafade)
     for (auto& op : m_operators) {
 	op (m_particles, m_particleCount, m_controlPoints, static_cast<float> (m_time), dt);
+    }
+
+    // Record per-particle position history for ropetrail renderer
+    if (m_useRopeRenderer && m_useTrailRenderer) {
+	const size_t maxHist = static_cast<size_t> (std::max (2, m_ropeSegments + 1));
+	const float sampleInterval = std::max (0.01f, (m_trailLength > 0.0f ? m_trailLength : 0.25f) / static_cast<float> (m_ropeSegments));
+	for (uint32_t i = 0; i < m_particleCount; i++) {
+	    auto& p = m_particles[i];
+	    if (p.age <= dt + 1e-4f || p.trailHistory.empty ()) {
+		p.trailHistory.clear ();
+		p.trailHistory.push_back (p.position);
+		p.trailTimer = 0.0f;
+	    } else {
+		p.trailHistory[0] = p.position;
+		p.trailTimer += dt;
+		if (p.trailTimer >= sampleInterval) {
+		    p.trailTimer = 0.0f;
+		    p.trailHistory.insert (p.trailHistory.begin (), p.position);
+		    if (p.trailHistory.size () > maxHist) {
+			p.trailHistory.resize (maxHist);
+		    }
+		}
+	    }
+	}
     }
 
     // Update animation frames
@@ -1826,8 +1986,8 @@ void CParticle::setupParticleUniforms () {
 }
 
 void CParticle::updateMatrices () {
-    glm::vec3 scale = m_particle.scale->value->getVec3 ();
-    glm::vec3 angles = m_particle.angles->value->getVec3 ();
+    glm::vec3 scale = m_resolvedScale;
+    glm::vec3 angles = m_resolvedAngles;
 
     m_modelMatrix = glm::mat4 (1.0f);
     m_modelMatrix = glm::translate (m_modelMatrix, m_transformedOrigin);
@@ -2320,4 +2480,110 @@ void CParticle::renderRope () {
 #if !NDEBUG
     glPopDebugGroup ();
 #endif
+}
+
+void CParticle::renderRopeTrails () {
+    if (m_particleCount == 0 || m_pass == nullptr) {
+	return;
+    }
+
+    uint32_t vertexIndex = 0;
+    uint32_t indexOffset = 0;
+    const uint32_t maxQuads = static_cast<uint32_t> (m_indices.size () / 6);
+
+    for (uint32_t pi = 0; pi < m_particleCount; pi++) {
+	const auto& p = m_particles[pi];
+	if (p.trailHistory.size () < 2) {
+	    continue;
+	}
+	const size_t nPts = p.trailHistory.size ();
+	const uint32_t nSegs = static_cast<uint32_t> (nPts - 1);
+	const float uvScale = (m_ropeUVScale > 0.0f) ? m_ropeUVScale : 1.0f;
+	const float trailLength = static_cast<float> (nSegs) / uvScale + 1.0f;
+
+	for (uint32_t s = 0; s < nSegs; s++) {
+	    if ((indexOffset / 6) >= maxQuads) {
+		break;
+	    }
+	    const float t0 = static_cast<float> (s) / static_cast<float> (nSegs);
+	    const float t1 = static_cast<float> (s + 1) / static_cast<float> (nSegs);
+	    const glm::vec3& posStart = p.trailHistory[s];
+	    const glm::vec3& posEnd = p.trailHistory[s + 1];
+	    const glm::vec3& posPrev = (s > 0) ? p.trailHistory[s - 1] : posStart;
+	    const glm::vec3& posAfter = (s + 2 < nPts) ? p.trailHistory[s + 2] : posEnd;
+
+	    const float sizeStart = m_ropeFadeSize ? p.size * (1.0f - t0) : p.size;
+	    const float sizeEnd = m_ropeFadeSize ? p.size * (1.0f - t1) : p.size;
+	    const float alphaStart = m_ropeFadeAlpha ? p.alpha * (1.0f - t0) : p.alpha;
+	    const float alphaEnd = m_ropeFadeAlpha ? p.alpha * (1.0f - t1) : p.alpha;
+	    const glm::vec4 colorStart (p.color, alphaStart);
+	    const glm::vec4 colorEnd (p.color, alphaEnd);
+
+	    auto addVert = [&] (float uvX, float uvY) {
+		const uint32_t base = vertexIndex * ROPE_FLOATS_PER_VERTEX;
+		m_vertices[base + 0] = posStart.x;
+		m_vertices[base + 1] = posStart.y;
+		m_vertices[base + 2] = posStart.z;
+		m_vertices[base + 3] = sizeStart;
+		m_vertices[base + 4] = posEnd.x;
+		m_vertices[base + 5] = posEnd.y;
+		m_vertices[base + 6] = posEnd.z;
+		m_vertices[base + 7] = trailLength;
+		m_vertices[base + 8] = posPrev.x;
+		m_vertices[base + 9] = posPrev.y;
+		m_vertices[base + 10] = posPrev.z;
+		m_vertices[base + 11] = static_cast<float> (s);
+		m_vertices[base + 12] = posAfter.x;
+		m_vertices[base + 13] = posAfter.y;
+		m_vertices[base + 14] = posAfter.z;
+		m_vertices[base + 15] = sizeEnd;
+		m_vertices[base + 16] = colorEnd.r;
+		m_vertices[base + 17] = colorEnd.g;
+		m_vertices[base + 18] = colorEnd.b;
+		m_vertices[base + 19] = colorEnd.a;
+		m_vertices[base + 20] = uvX;
+		m_vertices[base + 21] = uvY;
+		m_vertices[base + 22] = colorStart.r;
+		m_vertices[base + 23] = colorStart.g;
+		m_vertices[base + 24] = colorStart.b;
+		m_vertices[base + 25] = colorStart.a;
+		vertexIndex++;
+	    };
+
+	    uint32_t baseVertex = vertexIndex;
+	    addVert (0.0f, 0.0f);
+	    addVert (1.0f, 0.0f);
+	    addVert (1.0f, 1.0f);
+	    addVert (0.0f, 1.0f);
+
+	    m_indices[indexOffset++] = baseVertex + 0;
+	    m_indices[indexOffset++] = baseVertex + 1;
+	    m_indices[indexOffset++] = baseVertex + 2;
+	    m_indices[indexOffset++] = baseVertex + 2;
+	    m_indices[indexOffset++] = baseVertex + 3;
+	    m_indices[indexOffset++] = baseVertex + 0;
+	}
+    }
+
+    m_activeIndexCount = static_cast<GLsizei> (indexOffset);
+    if (m_activeIndexCount == 0) {
+	return;
+    }
+
+    glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
+    glBufferData (
+	GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (vertexIndex * ROPE_FLOATS_PER_VERTEX * sizeof (float)),
+	m_vertices.data (), GL_DYNAMIC_DRAW
+    );
+
+    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, m_ebo);
+    glBufferData (
+	GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr> (indexOffset * sizeof (uint32_t)), m_indices.data (),
+	GL_DYNAMIC_DRAW
+    );
+
+    updateMatrices ();
+    glEnable (GL_DEPTH_CLAMP);
+    m_pass->render ();
+    glDisable (GL_DEPTH_CLAMP);
 }

@@ -4,6 +4,7 @@
 #include "WallpaperEngine/Application/ApplicationContext.h"
 #include "WallpaperEngine/Application/WallpaperApplication.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/WebBrowser/WebBrowserContext.h"
 
 WallpaperEngine::Application::WallpaperApplication* app;
 
@@ -21,6 +22,11 @@ void initLogging () {
 }
 
 int main (int argc, char* argv[]) {
+    if (const int cefExit = WallpaperEngine::WebBrowser::WebBrowserContext::tryExecuteSubprocess (argc, argv);
+	cefExit >= 0) {
+	return cefExit;
+    }
+
     try {
 	// if type parameter is specified, this is a subprocess, so no logging should be enabled from our side
 	bool enableLogging = true;

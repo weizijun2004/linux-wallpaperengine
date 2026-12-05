@@ -11,3 +11,7 @@ packaging/archlinux/*
 *-protocol.c
 *-protocol.h
 AGENTS.md
+dist/
+__pycache__/
+*.py[cod]
+*.rpm

@@ -142,11 +142,16 @@ PropertySharedPtr PropertyParser::parseFile (const JSON& it, const std::string& 
 }
 
 PropertySharedPtr PropertyParser::parseTextInput (const JSON& it, const std::string& name) {
+    const auto val = it.optional ("value");
+    std::string strVal;
+    if (val.has_value ()) {
+	strVal = val->is_string () ? val->get<std::string> () : val->dump ();
+    }
     return std::make_shared<PropertyTextInput> (
 	PropertyData {
 	    .name = name,
 	    .text = it.optional<std::string> ("text", ""),
 	},
-	it.require ("value", "Property must have a value").dump ()
+	strVal
     );
 }

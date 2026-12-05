@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <random>
+#include <thread>
 
 #include "WallpaperEngine/Application/ApplicationContext.h"
 #include "WallpaperEngine/Assets/AssetLocator.h"
@@ -32,6 +33,7 @@ using namespace WallpaperEngine::Data::Model;
 class WallpaperApplication {
 public:
     explicit WallpaperApplication (ApplicationContext& context);
+    ~WallpaperApplication ();
 
     /**
      * Prepares the application for rendering.
@@ -182,5 +184,6 @@ private:
     uint32_t m_nextFrameScreenshot = 0;
     std::chrono::steady_clock::time_point m_pauseStart {};
     GLuint m_destinationFramebuffer = 0;
+    mutable std::thread m_screenshotThread;
 };
 } // namespace WallpaperEngine::Application

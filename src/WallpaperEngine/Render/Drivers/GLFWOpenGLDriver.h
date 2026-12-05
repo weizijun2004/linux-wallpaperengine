@@ -22,6 +22,7 @@ public:
     ~GLFWOpenGLDriver () override;
 
     [[nodiscard]] Output::Output& getOutput () override;
+    [[nodiscard]] const Output::Output& getOutput () const;
     [[nodiscard]] float getRenderTime () const override;
     bool closeRequested () override;
     void resizeWindow (glm::ivec2 size) override;

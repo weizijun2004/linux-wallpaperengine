@@ -52,6 +52,14 @@ public:
 	WAYLAND_LAYER_OVERLAY = 3,
     };
 
+    /**
+     * X11-only: how desktop backgrounds are rendered.
+     */
+    enum X11_MODE {
+	X11_MODE_DESKTOP = 0,
+	X11_MODE_ROOT = 1,
+    };
+
     struct PlaylistSettings {
 	uint32_t delayMinutes = 60;
 	std::string mode = "timer";
@@ -148,6 +156,11 @@ public:
 		/** Which wlr-layer-shell layer to use for desktop backgrounds */
 		WAYLAND_LAYER layer;
 	    } wayland;
+
+	    struct {
+		/** How X11 desktop backgrounds are rendered */
+		X11_MODE mode;
+	    } x11;
 	} render;
 
 	/**
@@ -172,6 +185,8 @@ public:
 	    bool enabled;
 	    /** If the mouse parallax should be disabled */
 	    bool disableparallax;
+	    /** Allow mouse clicks through even when another window covers the desktop */
+	    bool passthrough;
 	} mouse;
 
 	/**
@@ -222,6 +237,9 @@ public:
             .wayland = {
                 .layer = WAYLAND_LAYER_BOTTOM,
             },
+            .x11 = {
+                .mode = X11_MODE_DESKTOP,
+            },
         },
         .audio = {
             .enabled = true,
@@ -232,6 +250,7 @@ public:
         .mouse = {
             .enabled = true,
             .disableparallax = false,
+            .passthrough = false,
         },
         .screenshot = {
             .take = false,

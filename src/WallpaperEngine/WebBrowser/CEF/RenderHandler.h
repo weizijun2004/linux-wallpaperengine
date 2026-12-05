@@ -18,6 +18,8 @@ public:
     //! \brief
     ~RenderHandler () override = default;
 
+    void detach () { this->m_webdata = nullptr; }
+
     //! \brief CefRenderHandler interface
     void GetViewRect (CefRefPtr<CefBrowser> browser, CefRect& rect) override;
 

@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace WallpaperEngine::Data::Model {
 class DynamicValue;
@@ -24,6 +25,35 @@ struct ScriptContext {
 	int id;
 	std::string name;
     } object;
+};
+
+struct TimelineKeyframe {
+    float frame = 0.0f;
+    float value = 0.0f;
+};
+
+struct TimelineAnimation {
+    std::string name;
+    std::string mode = "loop"; // "loop", "single", "mirror"
+    float fps = 30.0f;
+    float length = 0.0f;
+    float currentFrame = 0.0f;
+    float rate = 1.0f;
+    bool playing = true;
+    bool dirty = true;
+    std::vector<std::vector<TimelineKeyframe>> channels;
+
+    void play ();
+    void pause ();
+    void stop ();
+    void setFrame (float frame);
+    [[nodiscard]] float getFrame () const { return currentFrame; }
+    [[nodiscard]] bool isPlaying () const { return playing; }
+    void setRate (float r) { rate = r; }
+    [[nodiscard]] float getRate () const { return rate; }
+    [[nodiscard]] float sampleChannel (size_t channelIndex, float frame) const;
+    void applyCurrentFrame (DynamicValue& owner, int updateSource);
+    void tick (float dt, DynamicValue& owner);
 };
 
 /**
@@ -137,6 +167,11 @@ public:
      */
     void setProperties (std::map<std::string, UserSettingUniquePtr> properties);
 
+    void setTimelineAnimation (TimelineAnimation animation);
+    [[nodiscard]] TimelineAnimation* getTimelineAnimation ();
+    [[nodiscard]] const TimelineAnimation* getTimelineAnimation () const;
+    void tickTimeline (float dt);
+
 private:
     /**
      * Notifies any listeners that the value has changed
@@ -159,5 +194,7 @@ private:
     std::optional<ConditionInfo> m_condition = std::nullopt;
     /** All the properties this script takes in */
     std::map<std::string, UserSettingUniquePtr> m_properties;
+    /** Optional keyframe timeline animation attached to this value */
+    std::optional<TimelineAnimation> m_timelineAnimation = std::nullopt;
 };
 }

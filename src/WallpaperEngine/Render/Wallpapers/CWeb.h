@@ -35,6 +35,7 @@ public:
     [[nodiscard]] int getHeight () const override { return this->m_height; }
 
     void setSize (int width, int height);
+    void onPageLoaded ();
 
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
@@ -44,13 +45,18 @@ protected:
     friend class CWallpaper;
 
 private:
+    [[nodiscard]] std::string buildUserPropertiesJson () const;
+    void pushAudioData ();
+
     WallpaperEngine::WebBrowser::WebBrowserContext& m_browserContext;
     CefRefPtr<CefBrowser> m_browser = nullptr;
     CefRefPtr<WallpaperEngine::WebBrowser::CEF::BrowserClient> m_client = nullptr;
-    WallpaperEngine::WebBrowser::CEF::RenderHandler* m_renderHandler = nullptr;
+    CefRefPtr<WallpaperEngine::WebBrowser::CEF::RenderHandler> m_renderHandler = nullptr;
 
     int m_width = 16;
     int m_height = 17;
+    bool m_pageLoaded = false;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool> (true);
 
     WallpaperEngine::Input::MouseClickStatus m_leftClick = Input::Released;
     WallpaperEngine::Input::MouseClickStatus m_rightClick = Input::Released;

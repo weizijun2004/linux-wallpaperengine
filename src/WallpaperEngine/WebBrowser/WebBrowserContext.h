@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 #include "WallpaperEngine/Application/ApplicationContext.h"
 #include "WallpaperEngine/Application/WallpaperApplication.h"
 #include "include/cef_app.h"
@@ -15,6 +17,8 @@ class BrowserApp;
 namespace WallpaperEngine::WebBrowser {
 class WebBrowserContext {
 public:
+    static int tryExecuteSubprocess (int argc, char* argv[]);
+
     explicit WebBrowserContext (WallpaperEngine::Application::WallpaperApplication& wallpaperApplication);
     ~WebBrowserContext ();
 
@@ -22,5 +26,6 @@ private:
     CefRefPtr<CefApp> m_browserApplication = nullptr;
     CefRefPtr<CefCommandLine> m_commandLine = nullptr;
     WallpaperEngine::Application::WallpaperApplication& m_wallpaperApplication;
+    std::filesystem::path m_cachePath;
 };
 } // namespace WallpaperEngine::WebBrowser
