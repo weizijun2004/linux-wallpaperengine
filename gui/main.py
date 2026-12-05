@@ -121,6 +121,36 @@ APP_CSS = """
     background-color: rgba(30, 158, 82, 0.94);
 }
 
+.wp-badge-res {
+    font-size: 9.5px;
+    font-weight: 600;
+    background-color: rgba(16, 20, 26, 0.78);
+    color: rgba(240, 245, 250, 0.94);
+}
+
+.res-info-box {
+    padding: 7px 10px;
+    border-radius: 8px;
+    background-color: color-mix(in srgb, var(--card-bg-color) 85%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border-color) 75%, transparent);
+}
+
+.res-info-main {
+    font-weight: 600;
+}
+
+.res-fit-good {
+    color: var(--success-color);
+}
+
+.res-fit-info {
+    color: var(--accent-color);
+}
+
+.res-fit-warn {
+    color: var(--warning-color);
+}
+
 .filter-bar button {
     min-height: 28px;
     padding: 2px 10px;
@@ -162,7 +192,7 @@ class MainWindow(Adw.ApplicationWindow):
         # Center: search + type filter
         center_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._search = Gtk.SearchEntry()
-        self._search.set_placeholder_text("搜尋桌布名稱、標籤或 ID…")
+        self._search.set_placeholder_text("搜尋名稱、標籤、解析度或直向…")
         self._search.set_size_request(250, -1)
         self._search.connect("search-changed", self._on_search_changed)
         center_box.append(self._search)

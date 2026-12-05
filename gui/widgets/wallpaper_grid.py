@@ -65,6 +65,18 @@ class WallpaperCard(Gtk.Box):
         self.monitor_badge_box.set_margin_end(6)
         overlay.add_overlay(self.monitor_badge_box)
 
+        # Bottom-right: native resolution / orientation badge
+        res_text = item.card_resolution_badge
+        if res_text:
+            res_lbl = Gtk.Label(label=res_text)
+            res_lbl.set_halign(Gtk.Align.END)
+            res_lbl.set_valign(Gtk.Align.END)
+            res_lbl.set_margin_bottom(6)
+            res_lbl.set_margin_end(6)
+            res_lbl.add_css_class("wp-badge")
+            res_lbl.add_css_class("wp-badge-res")
+            overlay.add_overlay(res_lbl)
+
         self.append(overlay)
 
         # Bottom title bar
@@ -186,7 +198,10 @@ class WallpaperGrid(Gtk.Box):
         if self._type_filter != "all" and item.wp_type != self._type_filter:
             return False
         if self._search_text:
-            hay = f"{item.title} {item.folder_name} {' '.join(item.tags)}".lower()
+            hay = (
+                f"{item.title} {item.folder_name} {' '.join(item.tags)} "
+                f"{item.search_resolution_tokens}"
+            ).lower()
             if self._search_text not in hay:
                 return False
         return True

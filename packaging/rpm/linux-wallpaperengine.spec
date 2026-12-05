@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:2}
+Release:        %{?pkg_release}%{!?pkg_release:3}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -130,6 +130,13 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-3
+- Display wallpaper native resolution, aspect ratio, and per-monitor
+  compatibility hints in the GTK4 GUI cards and inspector (plus search
+  support for resolution/orientation keywords).
+- Automatically pass --clamp border when scaling mode is fit to render clean
+  letterbox bars instead of edge pixel smearing.
+
 * Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-2
 - Always keep active wallpapers running in background after closing the GUI
   window (ignore legacy keep_running_on_close=false config values).

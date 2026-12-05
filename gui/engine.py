@@ -156,6 +156,10 @@ class EngineManager:
             monitor_name,
             "--scaling",
             assignment.scaling,
+        ]
+        if assignment.scaling == "fit":
+            cmd += ["--clamp", "border"]
+        cmd += [
             "--bg",
             assignment.wallpaper_path,
         ]
@@ -185,7 +189,10 @@ class EngineManager:
                     cmd += ["--set-property", f"{k}={v}"]
 
         for mname, a in active:
-            cmd += ["--screen-root", mname, "--scaling", a.scaling, "--bg", a.wallpaper_path]
+            cmd += ["--screen-root", mname, "--scaling", a.scaling]
+            if a.scaling == "fit":
+                cmd += ["--clamp", "border"]
+            cmd += ["--bg", a.wallpaper_path]
         return cmd
 
     def build_cli_snippet(

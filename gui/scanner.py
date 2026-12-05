@@ -3,12 +3,290 @@ from __future__ import annotations
 import json
 import os
 import re
+import struct
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from models import WallpaperItem, WallpaperProperty
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_RES_CACHE_FILE = Path.home() / ".cache" / "linux-wallpaperengine-gui" / "res_cache.json"
+
+
+def _load_res_cache() -> dict[str, dict[str, int]]:
+    if not _RES_CACHE_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(_RES_CACHE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_res_cache(cache: dict[str, dict[str, int]]) -> None:
+    try:
+        _RES_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _RES_CACHE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        os.replace(tmp, _RES_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def _probe_scene_resolution(wp_dir: Path, main_file: str) -> tuple[int, int, bool]:
+    """Return (width, height, is_dynamic) from scene.json / gifscene.json or scene.pkg."""
+    scene_data: dict[str, Any] | None = None
+    target_json_names = []
+    if main_file and main_file.lower().endswith(".json"):
+        target_json_names.append(main_file)
+    if "scene.json" not in target_json_names:
+        target_json_names.append("scene.json")
+
+    for jname in target_json_names:
+        raw_scene = wp_dir / jname
+        if raw_scene.is_file():
+            try:
+                scene_data = json.loads(raw_scene.read_text(encoding="utf-8-sig", errors="replace"))
+                break
+            except Exception:
+                scene_data = None
+
+    if scene_data is None:
+        pkg_candidates = []
+        if main_file:
+            if main_file.lower().endswith(".pkg"):
+                pkg_candidates.append(wp_dir / main_file)
+            else:
+                pkg_candidates.append(wp_dir / (Path(main_file).stem + ".pkg"))
+        pkg_candidates.append(wp_dir / "scene.pkg")
+        pkg_path = next((p for p in pkg_candidates if p.is_file()), None)
+        if pkg_path is not None:
+            try:
+                with open(pkg_path, "rb") as fh:
+                    hdr = fh.read(4)
+                    if len(hdr) == 4:
+                        mlen = struct.unpack("<I", hdr)[0]
+                        if 0 < mlen < 128:
+                            fh.seek(4 + mlen)
+                            cnt_raw = fh.read(4)
+                            if len(cnt_raw) == 4:
+                                cnt = struct.unpack("<I", cnt_raw)[0]
+                                entries: list[tuple[str, int, int]] = []
+                                for _ in range(min(cnt, 50000)):
+                                    nlen_raw = fh.read(4)
+                                    if len(nlen_raw) < 4:
+                                        break
+                                    nlen = struct.unpack("<I", nlen_raw)[0]
+                                    name = fh.read(nlen).decode("utf-8", errors="replace")
+                                    meta = fh.read(8)
+                                    if len(meta) < 8:
+                                        break
+                                    off, sz = struct.unpack("<II", meta)
+                                    entries.append((name, off, sz))
+                                base = fh.tell()
+                                wanted = set(target_json_names)
+                                for name, off, sz in entries:
+                                    if name in wanted and sz < 64 * 1024 * 1024:
+                                        fh.seek(base + off)
+                                        scene_data = json.loads(
+                                            fh.read(sz).decode("utf-8-sig", errors="replace")
+                                        )
+                                        break
+            except Exception:
+                scene_data = None
+
+    if isinstance(scene_data, dict):
+        general = scene_data.get("general")
+        if isinstance(general, dict):
+            op = general.get("orthogonalprojection")
+            if isinstance(op, dict):
+                try:
+                    w = int(round(float(op.get("width", 0))))
+                    h = int(round(float(op.get("height", 0))))
+                    if w > 0 and h > 0:
+                        return (w, h, False)
+                except (TypeError, ValueError):
+                    pass
+        # 3D perspective scenes without orthogonalprojection adapt to viewport aspect ratio
+        return (0, 0, True)
+
+    return (0, 0, False)
+
+
+def _probe_mp4_dimensions_fast(video_path: Path) -> tuple[int, int] | None:
+    """Fast pure-Python ISO BMFF (MP4/MOV) parser reading video tkhd dimensions (~0.1ms)."""
+    try:
+        file_size = video_path.stat().st_size
+        with open(video_path, "rb") as fh:
+
+            def _iter_boxes(start: int, end: int):
+                pos = start
+                while pos + 8 <= end:
+                    fh.seek(pos)
+                    hdr = fh.read(8)
+                    if len(hdr) < 8:
+                        break
+                    size, btype = struct.unpack(">I4s", hdr)
+                    hdr_len = 8
+                    if size == 1:
+                        ext = fh.read(8)
+                        if len(ext) < 8:
+                            break
+                        size = struct.unpack(">Q", ext)[0]
+                        hdr_len = 16
+                    elif size == 0:
+                        size = end - pos
+                    if size < hdr_len or pos + size > end:
+                        break
+                    yield btype, pos + hdr_len, pos + size
+                    pos += size
+
+            for btype, dstart, dend in _iter_boxes(0, file_size):
+                if btype != b"moov":
+                    continue
+                for sub_type, sstart, send in _iter_boxes(dstart, dend):
+                    if sub_type != b"trak":
+                        continue
+                    w, h = 0, 0
+                    is_video = False
+                    for ttype, tstart, tend in _iter_boxes(sstart, send):
+                        if ttype == b"tkhd" and tend - tstart >= 84:
+                            fh.seek(tstart)
+                            ver = fh.read(1)[0]
+                            off = 88 if ver == 1 else 76
+                            if tend - tstart >= off + 8:
+                                fh.seek(tstart + off)
+                                raw_w, raw_h = struct.unpack(">II", fh.read(8))
+                                w = raw_w >> 16
+                                h = raw_h >> 16
+                        elif ttype == b"mdia":
+                            for mtype, mstart, mend in _iter_boxes(tstart, tend):
+                                if mtype == b"hdlr" and mend - mstart >= 12:
+                                    fh.seek(mstart + 8)
+                                    if fh.read(4) == b"vide":
+                                        is_video = True
+                    if is_video and w > 0 and h > 0:
+                        return (w, h)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_video_ffprobe(video_path: Path) -> tuple[int, int] | None:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0:s=x",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if res.returncode == 0 and "x" in res.stdout:
+            first = res.stdout.strip().splitlines()[0]
+            w_s, h_s = first.split("x", 1)
+            w, h = int(w_s), int(h_s)
+            if w > 0 and h > 0:
+                return (w, h)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_wallpapers_resolution(items: list[WallpaperItem]) -> None:
+    cache = _load_res_cache()
+    cache_dirty = False
+    ffprobe_queue: list[tuple[WallpaperItem, Path, str, int, int]] = []
+
+    for item in items:
+        if item.wp_type == "web":
+            item.is_dynamic_resolution = True
+            continue
+
+        wp_dir = Path(item.path)
+        if item.wp_type == "scene":
+            candidates = []
+            if item.main_file:
+                candidates.append(wp_dir / item.main_file)
+                candidates.append(wp_dir / (Path(item.main_file).stem + ".pkg"))
+            candidates.extend([wp_dir / "scene.pkg", wp_dir / "scene.json"])
+            target = next((p for p in candidates if p.is_file()), None)
+            if target is not None:
+                try:
+                    st = target.stat()
+                    ckey = str(target.resolve())
+                    entry = cache.get(ckey)
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("mtime") == st.st_mtime_ns
+                        and entry.get("size") == st.st_size
+                    ):
+                        item.width = int(entry.get("w", 0))
+                        item.height = int(entry.get("h", 0))
+                        item.is_dynamic_resolution = bool(entry.get("dyn", 0))
+                        continue
+                    w, h, dyn = _probe_scene_resolution(wp_dir, item.main_file)
+                    item.width, item.height, item.is_dynamic_resolution = w, h, dyn
+                    cache[ckey] = {"mtime": st.st_mtime_ns, "size": st.st_size, "w": w, "h": h, "dyn": int(dyn)}
+                    cache_dirty = True
+                except OSError:
+                    pass
+            else:
+                w, h, dyn = _probe_scene_resolution(wp_dir, item.main_file)
+                item.width, item.height, item.is_dynamic_resolution = w, h, dyn
+            continue
+
+        if item.wp_type == "video" and item.main_file:
+            vpath = wp_dir / item.main_file
+            if not vpath.is_file():
+                continue
+            try:
+                st = vpath.stat()
+                ckey = str(vpath.resolve())
+            except OSError:
+                continue
+            entry = cache.get(ckey)
+            if (
+                isinstance(entry, dict)
+                and entry.get("mtime") == st.st_mtime_ns
+                and entry.get("size") == st.st_size
+            ):
+                item.width = int(entry.get("w", 0))
+                item.height = int(entry.get("h", 0))
+                continue
+
+            fast = _probe_mp4_dimensions_fast(vpath) if vpath.suffix.lower() in (".mp4", ".m4v", ".mov") else None
+            if fast is not None:
+                item.width, item.height = fast
+                cache[ckey] = {"mtime": st.st_mtime_ns, "size": st.st_size, "w": fast[0], "h": fast[1], "dyn": 0}
+                cache_dirty = True
+            else:
+                ffprobe_queue.append((item, vpath, ckey, st.st_mtime_ns, st.st_size))
+
+    if ffprobe_queue:
+        with ThreadPoolExecutor(max_workers=min(4, len(ffprobe_queue))) as pool:
+            futs = [(entry, pool.submit(_probe_video_ffprobe, entry[1])) for entry in ffprobe_queue]
+            for (item, _vpath, ckey, mtime, fsize), fut in futs:
+                res = fut.result()
+                if res is not None:
+                    item.width, item.height = res
+                    cache[ckey] = {"mtime": mtime, "size": fsize, "w": res[0], "h": res[1], "dyn": 0}
+                    cache_dirty = True
+
+    if cache_dirty:
+        _save_res_cache(cache)
 
 
 def _clean_label(raw: str, fallback: str) -> str:
@@ -250,5 +528,6 @@ def scan_wallpapers(wallpaper_dirs: list[str]) -> list[WallpaperItem]:
                 except OSError:
                     pass
 
+    _resolve_wallpapers_resolution(items)
     items.sort(key=lambda w: (w.title.lower(), w.folder_name))
     return items

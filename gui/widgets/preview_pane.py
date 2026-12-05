@@ -153,6 +153,25 @@ class PreviewPane(Gtk.Box):
         self._sub_lbl.add_css_class("caption")
         self._sub_lbl.add_css_class("dim-label")
         meta_box.append(self._sub_lbl)
+
+        # Native resolution & target monitor compatibility box
+        self._res_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self._res_box.add_css_class("res-info-box")
+        self._res_box.set_margin_top(4)
+
+        self._res_lbl = Gtk.Label(label="")
+        self._res_lbl.set_xalign(0.0)
+        self._res_lbl.set_wrap(True)
+        self._res_lbl.add_css_class("caption")
+        self._res_lbl.add_css_class("res-info-main")
+        self._res_box.append(self._res_lbl)
+
+        self._fit_lbl = Gtk.Label(label="")
+        self._fit_lbl.set_xalign(0.0)
+        self._fit_lbl.set_wrap(True)
+        self._fit_lbl.add_css_class("caption")
+        self._res_box.append(self._fit_lbl)
+        meta_box.append(self._res_box)
         content.append(meta_box)
 
         # Primary action buttons
@@ -326,6 +345,19 @@ class PreviewPane(Gtk.Box):
         tags_str = (" · " + ", ".join(item.tags[:3])) if item.tags else ""
         audio_str = " · 音頻回應" if item.supports_audio else ""
         self._sub_lbl.set_label(f"{item.wp_type.upper()} · ID {item.folder_name}{audio_str}{tags_str}")
+
+        res_prefix = "" if item.is_dynamic_resolution else "原始解析度："
+        self._res_lbl.set_label(f"{res_prefix}{item.resolution_summary}")
+
+        fit_cls, fit_msg = item.monitor_fit_info(monitor)
+        for cls in ("res-fit-good", "res-fit-info", "res-fit-warn"):
+            self._fit_lbl.remove_css_class(cls)
+        if fit_msg:
+            self._fit_lbl.add_css_class(fit_cls)
+            self._fit_lbl.set_label(fit_msg)
+            self._fit_lbl.set_visible(True)
+        else:
+            self._fit_lbl.set_visible(False)
 
         self.set_running_states(monitor_running, preview_running)
         self._sync_assignment_controls()
