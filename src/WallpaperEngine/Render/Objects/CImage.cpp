@@ -359,10 +359,16 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     }
 
     // wallpaper engine
-    this->m_pos.x -= scene_width / 2;
-    this->m_pos.y = scene_height / 2 - this->m_pos.y;
-    this->m_pos.z -= scene_width / 2;
-    this->m_pos.w = scene_height / 2 - this->m_pos.w;
+    const bool useOrthoCoords = scene.getCamera ().isOrthogonal () || this->getImage ().model->fullscreen;
+    if (useOrthoCoords) {
+	this->m_pos.x -= scene_width / 2;
+	this->m_pos.y = scene_height / 2 - this->m_pos.y;
+	this->m_pos.z -= scene_width / 2;
+	this->m_pos.w = scene_height / 2 - this->m_pos.w;
+	this->m_sceneZ = 0.0f;
+    } else {
+	this->m_sceneZ = origin.z;
+    }
 
     // register both FBOs into the scene
     std::ostringstream nameA, nameB;
@@ -379,9 +385,10 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     );
 
     // build a list of vertices, these might need some change later (or maybe invert the camera)
-    GLfloat sceneSpacePosition[] = { this->m_pos.x, this->m_pos.y, 0.0f, this->m_pos.x, this->m_pos.w, 0.0f,
-				     this->m_pos.z, this->m_pos.y, 0.0f, this->m_pos.z, this->m_pos.y, 0.0f,
-				     this->m_pos.x, this->m_pos.w, 0.0f, this->m_pos.z, this->m_pos.w, 0.0f };
+    GLfloat sceneSpacePosition[] = { this->m_pos.x, this->m_pos.y, this->m_sceneZ, this->m_pos.x, this->m_pos.w,
+				     this->m_sceneZ, this->m_pos.z, this->m_pos.y, this->m_sceneZ, this->m_pos.z,
+				     this->m_pos.y, this->m_sceneZ, this->m_pos.x, this->m_pos.w, this->m_sceneZ,
+				     this->m_pos.z, this->m_pos.w, this->m_sceneZ };
 
     float width = 1.0f;
     float height = 1.0f;
@@ -479,10 +486,16 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
 
     // compute the center of the image in scene space for rotation
     this->m_sceneCenter
-	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, 0.0f);
+	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, this->m_sceneZ);
 
-    this->m_modelViewProjectionScreen
-	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt ();
+    if (this->getImage ().model->fullscreen && !this->getScene ().getCamera ().isOrthogonal ()) {
+	this->m_modelViewProjectionScreen = glm::ortho<float> (
+	    -scene_width / 2.0f, scene_width / 2.0f, -scene_height / 2.0f, scene_height / 2.0f
+	);
+    } else {
+	this->m_modelViewProjectionScreen
+	    = this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt ();
+    }
 
     if (this->getImage ().model->passthrough) {
 	this->m_modelViewProjectionCopy = this->m_modelViewProjectionScreen;
@@ -1510,16 +1523,23 @@ void CImage::updateScenePosition (
 	this->m_pos.z -= scaledSize.x / 2.0f;
     }
 
-    this->m_pos.x -= sceneWidth / 2.0f;
-    this->m_pos.y = sceneHeight / 2.0f - this->m_pos.y;
-    this->m_pos.z -= sceneWidth / 2.0f;
-    this->m_pos.w = sceneHeight / 2.0f - this->m_pos.w;
+    const bool useOrthoCoords = this->getScene ().getCamera ().isOrthogonal () || this->getImage ().model->fullscreen;
+    if (useOrthoCoords) {
+	this->m_pos.x -= sceneWidth / 2.0f;
+	this->m_pos.y = sceneHeight / 2.0f - this->m_pos.y;
+	this->m_pos.z -= sceneWidth / 2.0f;
+	this->m_pos.w = sceneHeight / 2.0f - this->m_pos.w;
+	this->m_sceneZ = 0.0f;
+    } else {
+	this->m_sceneZ = origin.z;
+    }
 }
 
 void CImage::uploadGeometryBuffers (const glm::vec2& size) {
-    GLfloat sceneSpacePosition[] = { this->m_pos.x, this->m_pos.y, 0.0f, this->m_pos.x, this->m_pos.w, 0.0f,
-				     this->m_pos.z, this->m_pos.y, 0.0f, this->m_pos.z, this->m_pos.y, 0.0f,
-				     this->m_pos.x, this->m_pos.w, 0.0f, this->m_pos.z, this->m_pos.w, 0.0f };
+    GLfloat sceneSpacePosition[] = { this->m_pos.x, this->m_pos.y, this->m_sceneZ, this->m_pos.x, this->m_pos.w,
+				     this->m_sceneZ, this->m_pos.z, this->m_pos.y, this->m_sceneZ, this->m_pos.z,
+				     this->m_pos.y, this->m_sceneZ, this->m_pos.x, this->m_pos.w, this->m_sceneZ,
+				     this->m_pos.z, this->m_pos.w, this->m_sceneZ };
 
     float width = 1.0f;
     float height = 1.0f;
@@ -1567,7 +1587,7 @@ void CImage::uploadGeometryBuffers (const glm::vec2& size) {
     glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordCopy), texcoordCopy, GL_DYNAMIC_DRAW);
 
     this->m_sceneCenter
-	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, 0.0f);
+	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, this->m_sceneZ);
     this->m_modelViewProjectionCopy = this->getImage ().model->passthrough
 	? this->m_modelViewProjectionScreen
 	: glm::ortho<float> (0.0, size.x, 0.0, size.y);
@@ -1597,17 +1617,23 @@ void CImage::updateScreenSpacePosition () {
     const ResolvedTransform transform = this->updateGeometryBuffers ();
 
     // Build rotation from angles (already in radians from scene.json — see CParticle.cpp:2119)
-    // Negate X and Z rotations to account for Y-flipped coordinate system (CParticle.cpp:2120)
+    const bool isOrtho = this->getScene ().getCamera ().isOrthogonal ();
     const float angle = transform.angle;
     glm::mat4 rotModel = glm::mat4 (1.0f);
     if (angle != 0.0f) {
 	rotModel = glm::translate (rotModel, this->m_sceneCenter);
-	rotModel = glm::rotate (rotModel, -angle, glm::vec3 (0.0f, 0.0f, 1.0f));
+	rotModel = glm::rotate (rotModel, isOrtho ? -angle : angle, glm::vec3 (0.0f, 0.0f, 1.0f));
 	rotModel = glm::translate (rotModel, -this->m_sceneCenter);
     }
 
-    glm::mat4 mvp
-	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * rotModel;
+    glm::mat4 mvp;
+    if (this->getImage ().model->fullscreen && !isOrtho) {
+	const float sceneW = static_cast<float> (this->getScene ().getWidth ());
+	const float sceneH = static_cast<float> (this->getScene ().getHeight ());
+	mvp = glm::ortho<float> (-sceneW / 2.0f, sceneW / 2.0f, -sceneH / 2.0f, sceneH / 2.0f) * rotModel;
+    } else {
+	mvp = this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * rotModel;
+    }
 
     // Apply parallax displacement if enabled and this layer has non-zero parallax depth
     if (this->getScene ().getScene ().camera.parallax.enabled->value->getBool ()

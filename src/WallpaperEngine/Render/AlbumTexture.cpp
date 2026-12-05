@@ -67,46 +67,49 @@ void AlbumTexture::decrementUsageCount () const { }
 void AlbumTexture::update () const { }
 
 void AlbumTexture::copyContents (const TextureProvider& other) const noexcept {
+    const uint32_t w = other.getTextureWidth (0);
+    const uint32_t h = other.getTextureHeight (0);
+    if (w == 0 || h == 0) {
+	return;
+    }
+
     // fallback to gpu -> cpu -> gpu copy
     // RGBA8 texture: 4 bytes per pixel
-    size_t bufferSize = other.getTextureWidth (0) * other.getTextureHeight (0) * 4;
-
-    uint8_t* buffer = new uint8_t[bufferSize];
+    const size_t bufferSize = static_cast<size_t> (w) * static_cast<size_t> (h) * 4;
+    std::vector<uint8_t> buffer (bufferSize);
 
     // Read the source texture
     glBindTexture (GL_TEXTURE_2D, other.getTextureID (0));
+    glPixelStorei (GL_PACK_ALIGNMENT, 1);
 
     if (GLEW_VERSION_4_5) {
-	glGetnTexImage (GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, bufferSize, buffer);
+	glGetnTexImage (GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei> (bufferSize), buffer.data ());
     } else {
-	glGetTexImage (GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buffer);
+	glGetTexImage (GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buffer.data ());
     }
 
     // Upload into another texture
     glBindTexture (GL_TEXTURE_2D, this->m_textureID);
-    glTexImage2D (
-	GL_TEXTURE_2D, 0, GL_RGBA8, other.getTextureWidth (0), other.getTextureHeight (0), 0, GL_RGBA, GL_UNSIGNED_BYTE,
-	buffer
-    );
-
-    delete[] buffer;
+    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buffer.data ());
 
     // copy over the important metadata
-    this->m_width = other.getTextureWidth (0);
-    this->m_height = other.getTextureHeight (0);
+    this->m_width = w;
+    this->m_height = h;
     this->m_resolution = *other.getResolution ();
 }
 
 void AlbumTexture::load () const {
     this->m_width = 0;
     this->m_height = 0;
+    this->m_resolution = glm::vec4 (1.0f, 1.0f, 1.0f, 1.0f);
 
     for (const auto& project : this->getContext ().getApp ().getBackgrounds () | std::views::values) {
 	try {
 	    // try to open the file in any of the asset locators
 	    auto contents = project->assetLocator->read ("$mediaThumbnail");
 
-	    int width, height, channels;
+	    int width = 0, height = 0, channels = 0;
 
 	    auto* dataptr
 		= stbi_load_from_callbacks (&album_texture_callbacks, contents.get (), &width, &height, &channels, 4);
@@ -117,7 +120,7 @@ void AlbumTexture::load () const {
 
 	    ScopeGuard guard ([dataptr] { stbi_image_free (dataptr); });
 
-	    if (width == 0 || height == 0) {
+	    if (width <= 0 || height <= 0) {
 		continue;
 	    }
 
@@ -127,10 +130,11 @@ void AlbumTexture::load () const {
 
 	    // setup texture contents
 	    glBindTexture (GL_TEXTURE_2D, this->m_textureID);
-	    glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, dataptr);
+	    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+	    glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, dataptr);
 	    return;
-	} catch (AssetLoadException&) {
-	    // this is expected if the thumbnail is not available
+	} catch (const std::exception&) {
+	    // this is expected if the thumbnail is not available or transiently unreadable
 	}
     }
 }

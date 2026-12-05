@@ -70,8 +70,17 @@ CScene::CScene (
 
     this->m_parallaxDisplacement = { 0, 0 };
 
-    // TODO: CONVERSION
-    this->m_camera->setOrthogonalProjection (width, height);
+    if (scene->camera.projection.isPerspective) {
+	width = static_cast<float> (this->getContext ().getOutput ().getFullWidth ());
+	height = static_cast<float> (this->getContext ().getOutput ().getFullHeight ());
+	if (width <= 0.0f || height <= 0.0f) {
+	    width = 1920.0f;
+	    height = 1080.0f;
+	}
+	this->m_camera->setPerspectiveProjection (width, height);
+    } else {
+	this->m_camera->setOrthogonalProjection (width, height);
+    }
 
     // setup framebuffers here as they're required for the scene setup
     this->setupFramebuffers ();
@@ -98,6 +107,34 @@ CScene::CScene (
     // copy over objects by render order
     for (const auto& object : scene->objects) {
 	this->addObjectToRenderOrder (*object);
+    }
+
+    // In 3D perspective scenes, sort objects back-to-front along the camera view axis
+    // (preserving JSON order for coplanar objects via stable_sort) before adding bloom.
+    if (scene->camera.projection.isPerspective) {
+	const glm::vec3 camEye = this->m_camera->getEye ();
+	const glm::vec3 camDir = this->m_camera->getCenter () - camEye;
+	const glm::vec3 camFwd = (glm::length (camDir) > 1e-6f) ? glm::normalize (camDir) : glm::vec3 (0.0f, 0.0f, -1.0f);
+	auto worldDepth = [this, &camEye, &camFwd] (const CObject* obj) -> float {
+	    const Object* cur = &obj->getObject ();
+	    glm::vec3 pos (0.0f);
+	    int guard = 0;
+	    while (cur != nullptr && guard++ < 32) {
+		if (cur->origin && cur->origin->value) {
+		    pos += cur->origin->value->getVec3 ();
+		}
+		if (!cur->parent.has_value ()) {
+		    break;
+		}
+		const auto* pObj = this->getObject (cur->parent.value ());
+		cur = pObj ? &pObj->getObject () : nullptr;
+	    }
+	    return glm::dot (pos - camEye, camFwd);
+	};
+	std::stable_sort (
+	    this->m_objectsByRenderOrder.begin (), this->m_objectsByRenderOrder.end (),
+	    [&worldDepth] (const CObject* a, const CObject* b) { return worldDepth (a) > worldDepth (b); }
+	);
     }
 
     // create extra framebuffers for the bloom effect

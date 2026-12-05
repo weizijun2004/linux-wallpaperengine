@@ -192,6 +192,7 @@ private:
     std::vector<MaterialPassUniquePtr> m_virtualPassess = {};
 
     glm::vec4 m_pos = {};
+    float m_sceneZ = 0.0f;
     glm::vec3 m_sceneCenter = {};
     glm::vec2 m_size = {};
 

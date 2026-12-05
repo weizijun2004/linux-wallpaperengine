@@ -3,6 +3,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -49,6 +50,65 @@ std::string percentDecode (const std::string_view input) {
     return out;
 }
 
+int base64Val (unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+	return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+	return 26 + (c - 'a');
+    }
+    if (c >= '0' && c <= '9') {
+	return 52 + (c - '0');
+    }
+    if (c == '+' || c == '-') {
+	return 62;
+    }
+    if (c == '/' || c == '_') {
+	return 63;
+    }
+    return -1;
+}
+
+std::optional<std::string> decodeBase64DataUri (const std::string_view rawUrl) {
+    if (!rawUrl.starts_with ("data:")) {
+	return std::nullopt;
+    }
+    const size_t comma = rawUrl.find (',');
+    if (comma == std::string_view::npos) {
+	return std::nullopt;
+    }
+    const std::string_view header = rawUrl.substr (0, comma);
+    if (header.find (";base64") == std::string_view::npos) {
+	return std::nullopt;
+    }
+    const std::string_view payload = rawUrl.substr (comma + 1);
+    std::string decoded;
+    decoded.reserve ((payload.size () * 3) / 4);
+
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : payload) {
+	if (c == '=') {
+	    break;
+	}
+	const int d = base64Val (c);
+	if (d < 0) {
+	    continue;
+	}
+	val = (val << 6) + d;
+	valb += 6;
+	if (valb >= 0) {
+	    decoded.push_back (static_cast<char> ((val >> valb) & 0xFF));
+	    valb -= 8;
+	}
+    }
+
+    if (decoded.empty ()) {
+	return std::nullopt;
+    }
+    return decoded;
+}
+
 std::optional<std::filesystem::path> resolveMediaFile (const WallpaperEngine::Media::MediaSource& source) {
     const auto& urlOpt = source.getMediaInfo ().url;
     if (!urlOpt.has_value ()) {
@@ -77,9 +137,17 @@ ReadStreamSharedPtr MediaCoverAdapter::open (const std::filesystem::path& path) 
     }
 
     const std::string& rawUrl = *source.getMediaInfo ().url;
+    if (rawUrl.starts_with ("data:")) {
+	auto decoded = decodeBase64DataUri (rawUrl);
+	if (!decoded.has_value ()) {
+	    throw std::filesystem::filesystem_error ("Invalid data: URL for media cover", rawUrl, std::error_code ());
+	}
+	return std::make_shared<std::istringstream> (std::move (*decoded), std::ios::binary);
+    }
+
     if (!rawUrl.starts_with ("file://")) {
 	throw std::filesystem::filesystem_error (
-	    "Only file:// URLs are supported for media covers", rawUrl, std::error_code ()
+	    "Only file:// and data: URLs are supported for media covers", rawUrl, std::error_code ()
 	);
     }
 
@@ -100,6 +168,15 @@ ReadStreamSharedPtr MediaCoverAdapter::open (const std::filesystem::path& path) 
 bool MediaCoverAdapter::exists (const std::filesystem::path& path) const {
     if (!path.empty () && path != "$mediaThumbnail") {
 	return false;
+    }
+
+    const auto& urlOpt = source.getMediaInfo ().url;
+    if (!urlOpt.has_value ()) {
+	return false;
+    }
+
+    if (urlOpt->starts_with ("data:")) {
+	return urlOpt->find (";base64,") != std::string::npos;
     }
 
     const auto fileOpt = resolveMediaFile (source);

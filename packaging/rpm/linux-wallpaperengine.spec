@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:3}
+Release:        %{?pkg_release}%{!?pkg_release:5}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -130,6 +130,18 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-5
+- Fix MPRIS2 media integration and SceneScript album art dispatch: detect
+  paused players on startup, dispatch initial media properties and
+  $mediaThumbnail to scripts after init, separate metadata/thumbnail
+  notifications to avoid 2-second transition flicker, handle player
+  switch/exit via NameOwnerChanged, and support data: base64 covers.
+
+* Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-4
+- Add 3D perspective scene camera support (orthogonalprojection: null,
+  default camera object framing, back-to-front depth sorting, and
+  perspective-aware CImage/CText/CParticle rendering).
+
 * Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-3
 - Display wallpaper native resolution, aspect ratio, and per-monitor
   compatibility hints in the GTK4 GUI cards and inspector (plus search

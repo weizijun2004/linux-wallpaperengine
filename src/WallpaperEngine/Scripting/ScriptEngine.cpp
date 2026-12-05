@@ -285,12 +285,12 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
     m_scene (scene), m_mediaSource (mediaSource) {
     this->m_unregisterMediaUpdateCallback
 	= mediaSource.addMetadataListener ([this] (const Media::MediaSource::MediaInfo& info) {
-	      this->notifyMediaUpdate (info);
+	      this->notifyMediaMetadata (info, false);
 	  });
 
     this->m_unregisterAlbumArtUpdateCallback
 	= mediaSource.addAlbumArtListener ([this] (const Media::MediaSource::MediaInfo& info) {
-	      this->notifyMediaUpdate (info);
+	      this->notifyMediaThumbnail (info, false);
 	  });
 
     this->m_runtime = JS_NewRuntime ();
@@ -842,10 +842,14 @@ void ScriptEngine::tick () {
     // Advance audio buffers & pending timers/intervals first
     this->m_engineObject->tick ();
 
+    // Run init() and applyUserProperties() for any newly loaded modules first
     for (size_t i = 0; i < this->m_scriptModules.size (); ++i) {
 	auto& mod = *this->m_scriptModules[i];
-	this->bindModuleContext (mod);
+	if (mod.initialized && mod.userPropsApplied) {
+	    continue;
+	}
 
+	this->bindModuleContext (mod);
 	const bool preserveAlpha = (mod.value.getType () == DynamicValue::Vec4);
 
 	if (!mod.initialized) {
@@ -879,6 +883,23 @@ void ScriptEngine::tick () {
 	    }
 	    JS_FreeValue (this->m_context, applyFn);
 	}
+    }
+
+    // Dispatch initial MPRIS2 media state once modules are initialized
+    if (!this->m_initialMediaDispatched) {
+	this->m_initialMediaDispatched = true;
+	const auto& media = this->m_mediaSource.getMediaInfo ();
+	if (media.available) {
+	    this->notifyMediaThumbnail (media, true);
+	    this->notifyMediaMetadata (media, true);
+	}
+    }
+
+    for (size_t i = 0; i < this->m_scriptModules.size (); ++i) {
+	auto& mod = *this->m_scriptModules[i];
+	this->bindModuleContext (mod);
+
+	const bool preserveAlpha = (mod.value.getType () == DynamicValue::Vec4);
 
 	JSValue updateFn = JS_GetPropertyStr (this->m_context, mod.module, "update");
 	if (JS_IsFunction (this->m_context, updateFn)) {
@@ -941,7 +962,109 @@ void ScriptEngine::dispatchCursorEvent (int objectId, const char* eventName, con
     this->m_runningModule = nullptr;
 }
 
-void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {
+void ScriptEngine::notifyMediaMetadata (const Media::MediaSource::MediaInfo& media, bool forceAll) {
+    if (!this->m_context || !this->m_initialMediaDispatched) {
+	return;
+    }
+
+    const bool propsChanged = forceAll || media.title != this->m_lastMediaTitle
+	|| media.artist != this->m_lastMediaArtist || media.album != this->m_lastMediaAlbum;
+    const bool playbackChanged = forceAll || media.playbackState != this->m_lastPlaybackState;
+    const bool timelineChanged = forceAll || std::abs (media.position - this->m_lastMediaPosition) > 1e-6
+	|| std::abs (media.duration - this->m_lastMediaDuration) > 1e-6;
+
+    if (!propsChanged && !playbackChanged && !timelineChanged) {
+	return;
+    }
+
+    this->m_lastMediaTitle = media.title;
+    this->m_lastMediaArtist = media.artist;
+    this->m_lastMediaAlbum = media.album;
+    this->m_lastPlaybackState = media.playbackState;
+    this->m_lastMediaPosition = media.position;
+    this->m_lastMediaDuration = media.duration;
+
+    JSContext* ctx = this->m_context;
+
+    JSValue propertiesEvent = JS_UNDEFINED;
+    if (propsChanged) {
+	propertiesEvent = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, propertiesEvent, "title", JS_NewString (ctx, media.title.c_str ()));
+	JS_SetPropertyStr (ctx, propertiesEvent, "artist", JS_NewString (ctx, media.artist.c_str ()));
+	JS_SetPropertyStr (ctx, propertiesEvent, "albumTitle", JS_NewString (ctx, media.album.c_str ()));
+    }
+
+    JSValue playbackEvent = JS_UNDEFINED;
+    if (playbackChanged) {
+	playbackEvent = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, playbackEvent, "state", JS_NewInt32 (ctx, media.playbackState));
+    }
+
+    JSValue mediaTimelineEvent = JS_UNDEFINED;
+    if (timelineChanged) {
+	mediaTimelineEvent = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, mediaTimelineEvent, "position", JS_NewFloat64 (ctx, media.position));
+	JS_SetPropertyStr (ctx, mediaTimelineEvent, "duration", JS_NewFloat64 (ctx, media.duration));
+    }
+
+    auto callAndFree = [&] (LoadedModule& mod, JSValue& eventObj, const char* hook) {
+	JSValue args[] = { eventObj };
+	JSValue res = this->call (mod.module, 1, args, hook);
+	if (JS_IsException (res)) {
+	    logJSException (ctx, hook);
+	}
+	JS_FreeValue (ctx, res);
+    };
+
+    for (size_t i = 0; i < this->m_scriptModules.size (); ++i) {
+	auto& mod = *this->m_scriptModules[i];
+	this->bindModuleContext (mod);
+	if (propsChanged) {
+	    callAndFree (mod, propertiesEvent, "mediaPropertiesChanged");
+	}
+	if (playbackChanged) {
+	    callAndFree (mod, playbackEvent, "mediaPlaybackChanged");
+	}
+	if (timelineChanged) {
+	    callAndFree (mod, mediaTimelineEvent, "mediaTimelineChanged");
+	}
+    }
+
+    if (propsChanged) {
+	JS_FreeValue (ctx, propertiesEvent);
+    }
+    if (playbackChanged) {
+	JS_FreeValue (ctx, playbackEvent);
+    }
+    if (timelineChanged) {
+	JS_FreeValue (ctx, mediaTimelineEvent);
+    }
+
+    this->m_runningModule = nullptr;
+}
+
+void ScriptEngine::notifyMediaThumbnail (const Media::MediaSource::MediaInfo& media, bool force) {
+    if (!this->m_context || !this->m_initialMediaDispatched) {
+	return;
+    }
+
+    bool hasThumbnail = false;
+    if (media.url.has_value ()) {
+	try {
+	    const auto tex = this->m_scene.getContext ().resolveTexture ("$mediaThumbnail");
+	    hasThumbnail = (tex != nullptr && tex->isReady ());
+	} catch (...) {
+	    hasThumbnail = false;
+	}
+    }
+
+    if (!force && hasThumbnail == this->m_lastHasThumbnail && media.url == this->m_lastThumbnailUrl) {
+	return;
+    }
+
+    this->m_lastHasThumbnail = hasThumbnail;
+    this->m_lastThumbnailUrl = media.url;
+
     JSContext* ctx = this->m_context;
 
     DynamicValue primaryColorValue (glm::vec3 (0.12f, 0.12f, 0.12f));
@@ -954,51 +1077,25 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
     JSValue tertiaryColor = this->m_adapters.vec3->instantiate (tertiaryColorValue, true);
     JSValue highContrastColor = this->m_adapters.vec3->instantiate (highContrastColorValue, true);
 
-    JSValue propertiesEvent = JS_NewObject (ctx);
-    JS_SetPropertyStr (ctx, propertiesEvent, "title", JS_NewString (ctx, media.title.c_str ()));
-    JS_SetPropertyStr (ctx, propertiesEvent, "artist", JS_NewString (ctx, media.artist.c_str ()));
-    JS_SetPropertyStr (ctx, propertiesEvent, "albumTitle", JS_NewString (ctx, media.album.c_str ()));
-
-    JSValue playbackEvent = JS_NewObject (ctx);
-    JS_SetPropertyStr (ctx, playbackEvent, "state", JS_NewInt32 (ctx, media.playbackState));
-
-    JSValue mediaTimelineEvent = JS_NewObject (ctx);
-    JS_SetPropertyStr (ctx, mediaTimelineEvent, "position", JS_NewFloat64 (ctx, media.position));
-    JS_SetPropertyStr (ctx, mediaTimelineEvent, "duration", JS_NewFloat64 (ctx, media.duration));
-
     JSValue mediaThumbnailEvent = JS_NewObject (ctx);
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "hasThumbnail", JS_NewBool (ctx, media.url.has_value ()));
+    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "hasThumbnail", JS_NewBool (ctx, hasThumbnail));
     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "primaryColor", primaryColor);
     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "secondaryColor", secondaryColor);
     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "tertiaryColor", tertiaryColor);
     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "highContrastColor", highContrastColor);
 
-    JSValue propertiesArgs[] = { propertiesEvent };
-    JSValue playbackArgs[] = { playbackEvent };
-    JSValue mediaTimelineArgs[] = { mediaTimelineEvent };
     JSValue mediaThumbnailArgs[] = { mediaThumbnailEvent };
-
-    auto callAndFree = [&] (LoadedModule& mod, JSValue* args, const char* hook) {
-	JSValue res = this->call (mod.module, 1, args, hook);
-	if (JS_IsException (res)) {
-	    logJSException (ctx, hook);
-	}
-	JS_FreeValue (ctx, res);
-    };
 
     for (size_t i = 0; i < this->m_scriptModules.size (); ++i) {
 	auto& mod = *this->m_scriptModules[i];
 	this->bindModuleContext (mod);
-	callAndFree (mod, propertiesArgs, "mediaPropertiesChanged");
-	callAndFree (mod, playbackArgs, "mediaPlaybackChanged");
-	callAndFree (mod, mediaTimelineArgs, "mediaTimelineChanged");
-	callAndFree (mod, mediaThumbnailArgs, "mediaThumbnailChanged");
+	JSValue res = this->call (mod.module, 1, mediaThumbnailArgs, "mediaThumbnailChanged");
+	if (JS_IsException (res)) {
+	    logJSException (ctx, "mediaThumbnailChanged");
+	}
+	JS_FreeValue (ctx, res);
     }
 
-    JS_FreeValue (ctx, propertiesEvent);
-    JS_FreeValue (ctx, playbackEvent);
-    JS_FreeValue (ctx, mediaTimelineEvent);
     JS_FreeValue (ctx, mediaThumbnailEvent);
-
     this->m_runningModule = nullptr;
 }

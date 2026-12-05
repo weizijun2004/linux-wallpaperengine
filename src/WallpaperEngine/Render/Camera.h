@@ -20,6 +20,7 @@ public:
     ~Camera ();
 
     void setOrthogonalProjection (const float width, const float height);
+    void setPerspectiveProjection (const float width, const float height);
     void setCameraTransforms (const glm::vec3& eye, const glm::vec3& center, const glm::vec3& up);
 
     [[nodiscard]] const glm::vec3& getCenter () const;

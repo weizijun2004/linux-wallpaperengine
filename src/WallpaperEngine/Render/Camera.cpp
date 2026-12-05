@@ -28,8 +28,8 @@ void Camera::setCameraTransforms (const glm::vec3& eye, const glm::vec3& center,
     this->m_up = up;
     this->m_lookat = glm::lookAt (this->m_eye, this->m_center, this->m_up);
     if (this->m_isOrthogonal && this->m_width > 0.0f && this->m_height > 0.0f) {
-	const float nearz = this->m_camera.projection.nearz->value->getFloat ();
-	const float farz = this->m_camera.projection.farz->value->getFloat ();
+	const float nearz = std::min (0.0f, this->m_camera.projection.nearz->value->getFloat ());
+	const float farz = std::max (1000.0f, this->m_camera.projection.farz->value->getFloat ());
 	this->m_projection
 	    = glm::ortho<float> (-this->m_width / 2.0f, this->m_width / 2.0f, -this->m_height / 2.0f, this->m_height / 2.0f, nearz, farz);
 	this->m_projection = glm::translate (this->m_projection, this->m_eye);
@@ -58,10 +58,28 @@ void Camera::setOrthogonalProjection (const float width, const float height) {
     this->m_width = width;
     this->m_height = height;
 
-    float nearz = this->m_camera.projection.nearz->value->getFloat ();
-    float farz = this->m_camera.projection.farz->value->getFloat ();
+    // Orthogonal 2D scenes place layers at z = 0 with eye.z = 0; clamp nearz <= 0
+    // so general.nearz (e.g. 0.01) never clips the z = 0 scene plane.
+    const float nearz = std::min (0.0f, this->m_camera.projection.nearz->value->getFloat ());
+    const float farz = std::max (1000.0f, this->m_camera.projection.farz->value->getFloat ());
 
     this->m_projection = glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);
     this->m_projection = glm::translate (this->m_projection, this->getEye ());
     this->m_isOrthogonal = true;
+}
+
+void Camera::setPerspectiveProjection (const float width, const float height) {
+    this->m_width = width;
+    this->m_height = height;
+
+    const float fov = glm::clamp (this->getFov (), 1.0f, 175.0f);
+    const float nearz = std::max (0.01f, this->getNearZ ());
+    const float farz = std::max (nearz + 1.0f, this->getFarZ ());
+    const float aspect = (height > 0.0f) ? (width / height) : (16.0f / 9.0f);
+
+    this->m_projection = glm::perspective (glm::radians (fov), aspect, nearz, farz);
+    // Scene FBO is presented Y-flipped (NDC -1 = screen top, NDC +1 = screen bottom).
+    // Negating [1][1] maps world Y-up (+Y) to screen top while keeping X-right and -Z forward.
+    this->m_projection[1][1] *= -1.0f;
+    this->m_isOrthogonal = false;
 }

@@ -295,8 +295,10 @@ void CParticle::updateResolvedTransform () {
 	angles.z += accAngleZ;
     }
 
-    origin.x -= screenWidth / 2.0f;
-    origin.y = screenHeight / 2.0f - origin.y;
+    if (getScene ().getCamera ().isOrthogonal ()) {
+	origin.x -= screenWidth / 2.0f;
+	origin.y = screenHeight / 2.0f - origin.y;
+    }
     m_transformedOrigin = origin;
     m_resolvedScale = scale;
     m_resolvedAngles = angles;
@@ -2040,7 +2042,11 @@ void CParticle::applyParallaxToModelMatrix () {
 }
 
 void CParticle::updateParticleViewProjection () {
-    if ((m_particle.flags & 4) != 0) {
+    const bool isOrtho = getScene ().getCamera ().isOrthogonal ();
+    if (!isOrtho) {
+	m_viewProjectionMatrix = getScene ().getCamera ().getProjection () * getScene ().getCamera ().getLookAt ();
+	m_eyePosition = getScene ().getCamera ().getEye ();
+    } else if ((m_particle.flags & 4) != 0) {
 	// Perspective particles use a dedicated perspective projection
 	float width = getScene ().getCamera ().getWidth ();
 	float height = getScene ().getCamera ().getHeight ();

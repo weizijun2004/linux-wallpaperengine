@@ -918,21 +918,33 @@ void CText::render () {
 	const float alpha = m_text.alpha->value->getFloat ();
 	const ResolvedTransform resolved = this->resolveTransform (m_text);
 
-	// Match CImage's scene FBO coordinate convention (WE Y-up -> FBO Y-down)
-	const float scene_w = getScene ().getCamera ().getWidth ();
-	const float scene_h = getScene ().getCamera ().getHeight ();
-	const glm::vec3 gl_origin = {
-	    resolved.origin.x - scene_w * 0.5f,
-	    scene_h * 0.5f - resolved.origin.y,
-	    resolved.origin.z,
-	};
+	const bool isOrtho = getScene ().getCamera ().isOrthogonal ();
 	const glm::vec2 anchorOffset = computeAnchorOffset ();
 
-	glm::mat4 model = glm::translate (glm::mat4 (1.0f), gl_origin);
-	if (resolved.angle != 0.0f) {
-	    model = glm::rotate (model, -resolved.angle, glm::vec3 (0.0f, 0.0f, 1.0f));
+	glm::mat4 model (1.0f);
+	if (isOrtho) {
+	    // Match CImage's scene FBO coordinate convention (WE Y-up -> FBO Y-down)
+	    const float scene_w = getScene ().getCamera ().getWidth ();
+	    const float scene_h = getScene ().getCamera ().getHeight ();
+	    const glm::vec3 gl_origin = {
+		resolved.origin.x - scene_w * 0.5f,
+		scene_h * 0.5f - resolved.origin.y,
+		resolved.origin.z,
+	    };
+	    model = glm::translate (model, gl_origin);
+	    if (resolved.angle != 0.0f) {
+		model = glm::rotate (model, -resolved.angle, glm::vec3 (0.0f, 0.0f, 1.0f));
+	    }
+	    model = glm::scale (model, resolved.scale);
+	} else {
+	    // 3D perspective world coordinates are Y-up; negate local Y so quad UV.v=0
+	    // (glyph top, at local -hy) maps to +Y (screen top after camera Y-flip).
+	    model = glm::translate (model, resolved.origin);
+	    if (resolved.angle != 0.0f) {
+		model = glm::rotate (model, resolved.angle, glm::vec3 (0.0f, 0.0f, 1.0f));
+	    }
+	    model = glm::scale (model, glm::vec3 (resolved.scale.x, -resolved.scale.y, resolved.scale.z));
 	}
-	model = glm::scale (model, resolved.scale);
 	model = glm::translate (model, glm::vec3 (anchorOffset.x, anchorOffset.y, 0.0f));
 
 	const glm::mat4 mvp = getScene ().getCamera ().getProjection () * getScene ().getCamera ().getLookAt () * model;

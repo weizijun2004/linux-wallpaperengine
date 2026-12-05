@@ -6,6 +6,8 @@
 #include "WallpaperEngine/FileSystem/Container.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <glm/gtc/matrix_transform.hpp>
+
 using namespace WallpaperEngine::Data::Parsers;
 
 WallpaperUniquePtr WallpaperParser::parse (const JSON& file, Project& project) {
@@ -25,13 +27,61 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project) 
     const auto scene = JSON::parse (project.assetLocator->readString (file));
     const auto camera = scene.require ("camera", "Scenes must have a camera section");
     const auto general = scene.require ("general", "Scenes must have a general section");
-    const auto projection
-	= general.require ("orthogonalprojection", "General section must have orthogonal projection info");
+    const auto projectionOpt = general.optional ("orthogonalprojection");
+    const bool isPerspective = !projectionOpt.has_value () || projectionOpt->is_null ();
+    const bool isAuto = !isPerspective && projectionOpt->optional ("auto", false);
+    const int projWidth
+	= (isPerspective || isAuto) ? 0 : projectionOpt->require<int> ("width", "Projection must have a width");
+    const int projHeight
+	= (isPerspective || isAuto) ? 0 : projectionOpt->require<int> ("height", "Projection must have a height");
     const auto objects = scene.require ("objects", "Scenes must have an objects section");
     const auto& properties = project.properties;
 
-    // TODO: FIND IF THESE DEFAULTS ARE SENSIBLE OR NOT AND PERFORM PROPER VALIDATION WHEN CAMERA PREVIEW AND CAMERA
-    // PARALLAX ARE PRESENT
+    glm::vec3 camCenter = camera.require<glm::vec3> ("center", "Camera must have a center position");
+    glm::vec3 camEye = camera.require<glm::vec3> ("eye", "Camera must have an eye position");
+    glm::vec3 camUp = camera.require<glm::vec3> ("up", "Camera must have an up position");
+    auto fovSetting = general.optional ("fov").has_value () ? general.user ("fov", properties, 50.0f)
+							    : camera.user ("fov", properties, 50.0f);
+
+    // 3D perspective scenes define a default scene camera object ("camera": "default") whose
+    // origin/angles/fov frame the actual wallpaper (scene.camera is the editor viewport camera).
+    if (isPerspective) {
+	for (const auto& obj : objects) {
+	    const auto camTag = obj.optional<std::string> ("camera");
+	    if (!camTag.has_value () || (*camTag != "default" && !camTag->empty ())) {
+		continue;
+	    }
+	    const auto objEye = obj.optional<glm::vec3> ("origin");
+	    if (objEye.has_value ()) {
+		camEye = *objEye;
+		glm::mat4 rot (1.0f);
+		if (const auto ang = obj.optional<glm::vec3> ("angles"); ang.has_value ()) {
+		    rot = glm::rotate (rot, ang->z, glm::vec3 (0.0f, 0.0f, 1.0f));
+		    rot = glm::rotate (rot, ang->y, glm::vec3 (0.0f, 1.0f, 0.0f));
+		    rot = glm::rotate (rot, ang->x, glm::vec3 (1.0f, 0.0f, 0.0f));
+		}
+		const glm::vec3 forward = glm::vec3 (rot * glm::vec4 (0.0f, 0.0f, -1.0f, 0.0f));
+		camCenter = camEye + forward;
+		camUp = glm::vec3 (rot * glm::vec4 (0.0f, 1.0f, 0.0f, 0.0f));
+	    }
+	    if (obj.optional ("fov").has_value ()) {
+		const float zoom = std::max (0.01f, obj.optional<float> ("zoom", 1.0f));
+		auto objFov = obj.user ("fov", properties, 50.0f);
+		if (zoom != 1.0f && objFov && objFov->value) {
+		    objFov->value->update (
+			objFov->value->getFloat () / zoom, DynamicValue::UpdateSource::Initialization
+		    );
+		}
+		fovSetting = std::move (objFov);
+	    }
+	    break;
+	}
+    }
+
+    auto nearzSetting = general.optional ("nearz").has_value () ? general.user ("nearz", properties, 0.1f)
+								: camera.user ("nearz", properties, 0.0f);
+    auto farzSetting = general.optional ("farz").has_value () ? general.user ("farz", properties, 10000.0f)
+							      : camera.user ("farz", properties, 1000.0f);
 
     return std::make_unique <Scene> (
         WallpaperData {
@@ -64,17 +114,18 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project) 
                     .speed = general.user ("camerashakespeed", properties, 0.0f),
                 },
                 .configuration = {
-                    .center = camera.require <glm::vec3> ("center", "Camera must have a center position"),
-                    .eye = camera.require <glm::vec3> ("eye", "Camera must have an eye position"),
-                    .up = camera.require <glm::vec3> ("up", "Camera must have an up position"),
+                    .center = camCenter,
+                    .eye = camEye,
+                    .up = camUp,
                 },
                 .projection = {
-                    .width  = projection.optional ("auto", false) ? 0 : projection.require <int> ("width",  "Projection must have a width"),
-                    .height = projection.optional ("auto", false) ? 0 : projection.require <int> ("height", "Projection must have a height"),
-                    .isAuto = projection.optional ("auto", false),
-                    .nearz = camera.user ("nearz", properties, 0.0f),
-                    .farz = camera.user ("farz", properties, 1000.0f),
-                    .fov = camera.user ("fov", properties, 50.0f)
+                    .width  = projWidth,
+                    .height = projHeight,
+                    .isAuto = isAuto,
+                    .isPerspective = isPerspective,
+                    .nearz = std::move (nearzSetting),
+                    .farz = std::move (farzSetting),
+                    .fov = std::move (fovSetting)
                 }
             },
             .objects = parseObjects (objects, project),

@@ -83,6 +83,8 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
 	sLog.error ("Light objects are not supported yet");
     } else if (shapeIt != it.end ()) {
 	sLog.error ("VolumeLight objects are not supported yet");
+    } else if (it.find ("camera") != it.end ()) {
+	// Scene camera objects are handled during scene projection parsing
     } else {
 	if (!it.optional ("solid", false)) {
 	    // dump the object for now, might want to change later

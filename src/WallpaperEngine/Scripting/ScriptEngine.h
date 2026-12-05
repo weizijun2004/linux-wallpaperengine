@@ -139,7 +139,8 @@ private:
     JSValue call (JSValue module, int argc, JSValueConst argv[], const char* name);
 
     void installBuiltins ();
-    void notifyMediaUpdate (const Media::MediaSource::MediaInfo& media);
+    void notifyMediaMetadata (const Media::MediaSource::MediaInfo& media, bool forceAll = false);
+    void notifyMediaThumbnail (const Media::MediaSource::MediaInfo& media, bool force = false);
     void ensureLayerRegistry ();
 
     JSRuntime* m_runtime = nullptr;
@@ -170,6 +171,15 @@ private:
     Media::MediaSource& m_mediaSource;
     std::function<void ()> m_unregisterMediaUpdateCallback;
     std::function<void ()> m_unregisterAlbumArtUpdateCallback;
+    bool m_initialMediaDispatched = false;
+    std::string m_lastMediaTitle;
+    std::string m_lastMediaArtist;
+    std::string m_lastMediaAlbum;
+    Media::MediaSource::PlaybackState m_lastPlaybackState = Media::MediaSource::PlaybackState::Stopped;
+    double m_lastMediaPosition = -1.0;
+    double m_lastMediaDuration = -1.0;
+    std::optional<std::string> m_lastThumbnailUrl;
+    bool m_lastHasThumbnail = false;
 
     JSObjectAdapters m_adapters;
 };

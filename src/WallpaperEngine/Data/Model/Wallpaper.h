@@ -99,6 +99,7 @@ struct SceneData {
 	    int width;
 	    int height;
 	    bool isAuto;
+	    bool isPerspective = false;
 	    UserSettingUniquePtr nearz;
 	    UserSettingUniquePtr farz;
 	    UserSettingUniquePtr fov;
