@@ -105,8 +105,12 @@ template <typename T> bool readPOD (const std::vector<char>& data, size_t& pos, 
 }
 
 std::optional<PuppetMeshBlock> findPuppetMeshBlock (const std::vector<char>& data, size_t startOffset, size_t mdlsOffset) {
-    // Match exact layout [vertexBytes][vertices][indexBytes][indices] ending right at mdlsOffset
-    for (size_t offset = startOffset; offset + sizeof (uint32_t) * 2 < mdlsOffset; offset++) {
+    // Match [vertexBytes][vertices][indexBytes][indices] ending at or before mdlsOffset.
+    // MDLV0016/0019 end right at mdlsOffset; MDLV0021/0023 append submesh / extra vertex tables before MDLS.
+    const size_t scanLimit = std::min (startOffset + 256, mdlsOffset > sizeof (uint32_t) * 2 ? mdlsOffset - sizeof (uint32_t) * 2 : 0);
+    std::optional<PuppetMeshBlock> bestFallback;
+
+    for (size_t offset = startOffset; offset < scanLimit; offset++) {
 	uint32_t candidateVertexBytes = 0;
 	std::memcpy (&candidateVertexBytes, data.data () + offset, sizeof (uint32_t));
 	const size_t verticesOffset = offset + sizeof (uint32_t);
@@ -124,11 +128,11 @@ std::optional<PuppetMeshBlock> findPuppetMeshBlock (const std::vector<char>& dat
 	    continue;
 	}
 
-	if (indicesOffset + candidateIndexBytes != mdlsOffset) {
+	if (indicesOffset + candidateIndexBytes > mdlsOffset) {
 	    continue;
 	}
 
-	// Determine stride (52 for MDLV0016, 80 for MDLV0019/0021/0023) using max vertex index
+	// Determine stride (52 for MDLV0016, 80 for MDLV0019/0021/0023) using vertex flag and max index
 	const size_t indexCount = candidateIndexBytes / sizeof (uint16_t);
 	uint16_t maxIdx = 0;
 	for (size_t i = 0; i < indexCount; i++) {
@@ -140,8 +144,17 @@ std::optional<PuppetMeshBlock> findPuppetMeshBlock (const std::vector<char>& dat
 	}
 	const size_t minVerts = static_cast<size_t> (maxIdx) + 1;
 
+	uint32_t vflag = 0;
+	if (offset >= sizeof (uint32_t)) {
+	    std::memcpy (&vflag, data.data () + offset - sizeof (uint32_t), sizeof (uint32_t));
+	}
+
 	size_t stride = 0;
-	if (minVerts > 0 && candidateVertexBytes == minVerts * 52) {
+	if (vflag == 0x01800009u && candidateVertexBytes % 52 == 0 && (candidateVertexBytes / 52) >= minVerts) {
+	    stride = 52;
+	} else if (vflag == 0x0180000fu && candidateVertexBytes % 80 == 0 && (candidateVertexBytes / 80) >= minVerts) {
+	    stride = 80;
+	} else if (minVerts > 0 && candidateVertexBytes == minVerts * 52) {
 	    stride = 52;
 	} else if (minVerts > 0 && candidateVertexBytes == minVerts * 80) {
 	    stride = 80;
@@ -153,16 +166,38 @@ std::optional<PuppetMeshBlock> findPuppetMeshBlock (const std::vector<char>& dat
 	    continue;
 	}
 
-	return PuppetMeshBlock {
+	// Sanity-check first vertex position & UV are finite floats
+	float vx = 0.0f, vy = 0.0f, vz = 0.0f, vu = 0.0f, vv = 0.0f;
+	const size_t uvOff = (stride == 52) ? 44 : 72;
+	std::memcpy (&vx, data.data () + verticesOffset + 0, sizeof (float));
+	std::memcpy (&vy, data.data () + verticesOffset + 4, sizeof (float));
+	std::memcpy (&vz, data.data () + verticesOffset + 8, sizeof (float));
+	std::memcpy (&vu, data.data () + verticesOffset + uvOff, sizeof (float));
+	std::memcpy (&vv, data.data () + verticesOffset + uvOff + 4, sizeof (float));
+	if (!std::isfinite (vx) || !std::isfinite (vy) || !std::isfinite (vz) || !std::isfinite (vu)
+	    || !std::isfinite (vv)) {
+	    continue;
+	}
+
+	PuppetMeshBlock block {
 	    .headerOffset = offset,
 	    .verticesOffset = verticesOffset,
 	    .vertexBytes = candidateVertexBytes,
 	    .indexBytes = candidateIndexBytes,
 	    .vertexStride = stride,
 	};
+
+	const bool exactEnd = (indicesOffset + candidateIndexBytes == mdlsOffset);
+	const bool knownFlag = (vflag == 0x01800009u || vflag == 0x0180000fu);
+	if (exactEnd || knownFlag) {
+	    return block;
+	}
+	if (!bestFallback.has_value ()) {
+	    bestFallback = block;
+	}
     }
 
-    return std::nullopt;
+    return bestFallback;
 }
 
 float lerpAngle (float a, float b, float t) {
@@ -699,7 +734,16 @@ bool CImage::loadPuppetMesh (const glm::vec2& size) {
 	this->m_puppetAnimations.clear ();
 	if (mdlaOffset + markerSize < data.size () && !this->m_puppetBones.empty ()) {
 	    size_t pos = mdlaOffset;
-	    (void) readCString (data, pos); // MDLA0003 / MDLA0005
+	    const std::string mdlaMagic = readCString (data, pos); // MDLA0003 / MDLA0005 / MDLA0006
+	    int mdlaVersion = 3;
+	    if (mdlaMagic.size () >= 8 && mdlaMagic.rfind ("MDLA", 0) == 0) {
+		try {
+		    mdlaVersion = std::stoi (mdlaMagic.substr (4));
+		} catch (...) {
+		    mdlaVersion = 3;
+		}
+	    }
+	    const size_t animTrailerBytes = (mdlaVersion >= 6) ? 35 : ((mdlaVersion == 5) ? 34 : 9);
 	    uint32_t sectionEnd = 0;
 	    uint32_t numAnims = 0;
 	    if (readPOD (data, pos, sectionEnd) && readPOD (data, pos, numAnims) && numAnims < 512) {
@@ -749,14 +793,9 @@ bool CImage::loadPuppetMesh (const glm::vec2& size) {
 			break;
 		    }
 
-		    // Skip standard 9-byte trailer (2 uint32 counts + 1 byte) between animations
-		    if (pos + 8 <= data.size ()) {
-			uint32_t c1 = 0, c2 = 0;
-			(void) readPOD (data, pos, c1);
-			(void) readPOD (data, pos, c2);
-			if (pos < data.size ()) {
-			    pos += 1;
-			}
+		    // Skip version-specific trailer between animations (9B in MDLA0003, 34B in MDLA0005, 35B in MDLA0006)
+		    if (pos + animTrailerBytes <= data.size ()) {
+			pos += animTrailerBytes;
 		    }
 
 		    this->m_puppetAnimations.push_back (std::move (anim));

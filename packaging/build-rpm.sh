@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION="${1:-1.0.0}"
-RELEASE="${2:-5}"
+RELEASE="${2:-6}"
 
 BUILD_DIR="${WORKSPACE_DIR}/build"
 ENGINE_BIN="${BUILD_DIR}/output/linux-wallpaperengine"

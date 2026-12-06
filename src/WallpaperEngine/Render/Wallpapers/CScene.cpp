@@ -10,6 +10,7 @@
 
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Scripting/ScriptableObject.h"
 
 #include <ranges>
 
@@ -289,8 +290,8 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
 
 	renderObject = new Objects::CParticle (*this, particleData);
     } else {
-	sLog.error ("Unknown object type, creating placeholder, empty object: ", object.id);
-	renderObject = new CObject (*this, object);
+	sLog.debug ("Creating scriptable transform group object: ", object.id);
+	renderObject = new Scripting::ScriptableObject (*this, object);
     }
 
     try {

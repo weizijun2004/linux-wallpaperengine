@@ -56,10 +56,18 @@ WallpaperEngine::Data::Builders::ColorBuilder::parse (const std::string& value, 
     }
 
     if (copy.find ('.') == std::string::npos) {
-	const auto final = vectorSize == 3 ? glm::ivec4 (VectorBuilder::parse<glm::ivec3> (copy), alpha * 255)
-					   : VectorBuilder::parse<glm::ivec4> (copy);
-
-	return { final.r / 255.0f, final.g / 255.0f, final.b / 255.0f, final.a / 255.0f };
+	const auto parsed = vectorSize == 3 ? glm::vec4 (VectorBuilder::parse<glm::vec3> (copy), alpha)
+					    : VectorBuilder::parse<glm::vec4> (copy);
+	const float maxRgb = std::max ({ parsed.r, parsed.g, parsed.b });
+	if (maxRgb > 1.0f || (vectorSize == 4 && parsed.a > 1.0f)) {
+	    return {
+		parsed.r / 255.0f,
+		parsed.g / 255.0f,
+		parsed.b / 255.0f,
+		vectorSize == 4 ? (parsed.a / 255.0f) : alpha,
+	    };
+	}
+	return Model::Color (parsed);
     }
 
     return Model::Color (

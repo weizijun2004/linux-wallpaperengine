@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:5}
+Release:        %{?pkg_release}%{!?pkg_release:6}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -130,6 +130,14 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-6
+- Support MDLV0021/MDLV0023 puppet models (submesh/extra tables before MDLS)
+  and MDLA0005/MDLA0006 multi-animation trailers in CImage.
+- Fix ColorBuilder treating normalized integer colors like "1 1 1" as 0-255
+  RGB (turning default white borders and text black).
+- Instantiate empty scene transform-group objects as ScriptableObject so
+  group origin/scale scripts run cleanly.
+
 * Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-5
 - Fix MPRIS2 media integration and SceneScript album art dispatch: detect
   paused players on startup, dispatch initial media properties and
