@@ -26,6 +26,12 @@ namespace Detectors {
 
 	Display* m_display = nullptr;
 	Window m_root;
+	Atom m_netClientListAtom = None;
+	Atom m_wmWindowTypeAtom = None;
+	Atom m_wmWindowTypeDesktopAtom = None;
+	Atom m_wmWindowTypeDockAtom = None;
+	Atom m_wmStateAtom = None;
+	Atom m_wmStateFullscreenAtom = None;
 	std::map<std::string, glm::ivec4> m_screens = {};
 	VideoDriver& m_driver;
     };

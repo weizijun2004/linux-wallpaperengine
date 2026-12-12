@@ -4,17 +4,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION="${1:-1.0.0}"
-RELEASE="${2:-6}"
+RELEASE="${2:-7}"
 
 BUILD_DIR="${WORKSPACE_DIR}/build"
-ENGINE_BIN="${BUILD_DIR}/output/linux-wallpaperengine"
-if [[ ! -x "${ENGINE_BIN}" ]]; then
-    echo "Engine binary not found; configuring and building linux-wallpaperengine first..."
-    if [[ ! -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
-        cmake -S "${WORKSPACE_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
-    fi
-    cmake --build "${BUILD_DIR}" --target linux-wallpaperengine -j"$(nproc)"
+
+if [[ ! -f "${WORKSPACE_DIR}/src/External/glslang-WallpaperEngine/CMakeLists.txt" ]]; then
+    echo "Initializing git submodules under src/External/..."
+    git -C "${WORKSPACE_DIR}" submodule update --init --recursive
 fi
+
+if [[ ! -f "${BUILD_DIR}/Makefile" ]]; then
+    cmake -S "${WORKSPACE_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
+fi
+
+cmake --build "${BUILD_DIR}" --target linux-wallpaperengine -j"$(nproc)"
 
 RPMBUILD_TOP="$(mktemp -d /tmp/lwe-rpmbuild.XXXXXX)"
 trap 'rm -rf "${RPMBUILD_TOP}"' EXIT

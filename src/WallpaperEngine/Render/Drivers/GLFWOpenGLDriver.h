@@ -32,6 +32,7 @@ public:
     [[nodiscard]] glm::ivec2 getFramebufferSize () const override;
     [[nodiscard]] uint32_t getFrameCounter () const override;
     void dispatchEventQueue () override;
+    void pollEventsWhilePaused () override;
     [[nodiscard]] void* getProcAddress (const char* name) const override;
 
     GLFWwindow* getWindow () const;
@@ -42,5 +43,6 @@ private:
     Output::Output* m_output = nullptr;
     GLFWwindow* m_window = nullptr;
     uint32_t m_frameCounter = 0;
+    bool m_needsRefresh = false;
 };
 } // namespace WallpaperEngine::Render::Drivers

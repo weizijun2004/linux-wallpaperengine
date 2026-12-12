@@ -30,7 +30,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
-#define FULLSCREEN_CHECK_WAIT_TIME 250
+#define FULLSCREEN_CHECK_WAIT_TIME 50000
 
 float g_Time;
 float g_TimeLast;
@@ -893,6 +893,12 @@ void WallpaperApplication::render () {
     static struct tm* timeinfo;
 
     if (this->m_isPaused) {
+	this->m_videoDriver->pollEventsWhilePaused ();
+	if (this->m_videoDriver->closeRequested ()) {
+	    sLog.out ("Stop requested by driver");
+	    this->m_context.state.general.keepRunning = false;
+	    return;
+	}
 	usleep (FULLSCREEN_CHECK_WAIT_TIME);
 	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
 	    return;

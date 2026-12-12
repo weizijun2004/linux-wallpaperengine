@@ -62,6 +62,13 @@ GLFWOpenGLDriver::GLFWOpenGLDriver (const char* windowTitle, ApplicationContext&
 	sLog.exception ("Cannot create window");
     }
 
+    glfwSetWindowUserPointer (this->m_window, this);
+    glfwSetWindowRefreshCallback (this->m_window, [] (GLFWwindow* window) {
+	if (auto* self = static_cast<GLFWOpenGLDriver*> (glfwGetWindowUserPointer (window))) {
+	    self->m_needsRefresh = true;
+	}
+    });
+
     // make context current, required for glew initialization
     glfwMakeContextCurrent (this->m_window);
 
@@ -159,6 +166,7 @@ void GLFWOpenGLDriver::dispatchEventQueue () {
     // TODO: AS THOSE, MORE THAN LIKELY, WILL REQUIRE OF A DIFFERENT PROCESSING RATE
     // update the output with the given image
     this->m_output->updateRender ();
+    this->m_needsRefresh = false;
     // do buffer swapping first
     glfwSwapBuffers (this->m_window);
     // poll for events
@@ -172,6 +180,30 @@ void GLFWOpenGLDriver::dispatchEventQueue () {
     if ((endTime - startTime) < minimumTime) {
 	usleep ((minimumTime - (endTime - startTime)) * CLOCKS_PER_SEC);
     }
+}
+
+void GLFWOpenGLDriver::pollEventsWhilePaused () {
+    glfwPollEvents ();
+
+    if (!this->m_needsRefresh || this->m_frameCounter == 0 || this->m_output == nullptr) {
+	return;
+    }
+
+    this->m_needsRefresh = false;
+
+    // Re-blit the last rendered scene FBO without advancing the frame counter or re-simulating the scene.
+    // This ensures compositor unredirect -> re-redirect (Expose) never leaves a black or ghosted desktop window.
+    const uint32_t savedFrameCounter = this->m_frameCounter;
+    this->m_frameCounter = savedFrameCounter - 1;
+
+    glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (const auto& [screen, viewport] : this->m_output->getViewports ()) {
+	this->getApp ().update (viewport);
+    }
+    this->m_output->updateRender ();
+    glfwSwapBuffers (this->m_window);
+
+    this->m_frameCounter = savedFrameCounter;
 }
 
 void* GLFWOpenGLDriver::getProcAddress (const char* name) const {

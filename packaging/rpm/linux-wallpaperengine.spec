@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:6}
+Release:        %{?pkg_release}%{!?pkg_release:7}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -130,6 +130,15 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Sat Dec 12 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-7
+- Make X11 fullscreen detection per-monitor aware (via XTranslateCoordinates)
+  and cache EWMH atoms so fullscreen on one monitor does not pause other monitors.
+- Fix paused loop busy-wait (250 us -> 50 ms), keep polling GLFW events while
+  paused, and re-blit the last rendered frame on window refresh/Expose so
+  compositor unredirect -> re-redirect never leaves black/ghosted backgrounds.
+- Preserve #if/#ifdef guards for conditional #include directives in ShaderUnit
+  (fixes SOFTBLEND_DEPTH_SAMPLER undeclared errors in particle shaders).
+
 * Sat Dec 05 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-6
 - Support MDLV0021/MDLV0023 puppet models (submesh/extra tables before MDLS)
   and MDLA0005/MDLA0006 multi-animation trailers in CImage.
