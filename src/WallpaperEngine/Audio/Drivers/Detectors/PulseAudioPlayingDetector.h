@@ -2,7 +2,9 @@
 
 #include "AudioPlayingDetector.h"
 #include <chrono>
+#include <cstdint>
 #include <pulse/pulseaudio.h>
+#include <set>
 
 namespace WallpaperEngine::Audio::Drivers::Detectors {
 class PulseAudioPlayingDetector final : public AudioPlayingDetector {
@@ -20,33 +22,29 @@ public:
     [[nodiscard]] bool isConnected () const;
 
 private:
-    /**
-     * Starts connecting to the PulseAudio server, update () carries on with it without blocking
-     */
     void connect ();
-    /**
-     * Drops the current connection to the PulseAudio server, if any
-     */
     void disconnect ();
-    /**
-     * Gives up on the current connection, a new one is attempted later
-     */
     void connectionFailed ();
-    /**
-     * Runs the mainloop until done returns true or the timeout passes
-     *
-     * @return If done returned true before the timeout
-     */
-    template <typename Predicate> bool iterateUntil (Predicate done, std::chrono::milliseconds timeout);
+    void onContextReady ();
+    void onSinkInputInfo (const pa_sink_input_info* info);
+    void onSinkInputRemoved (uint32_t index);
+
+    static void contextStateCallback (pa_context* ctx, void* userdata);
+    static void subscribeCallback (pa_context* ctx, pa_subscription_event_type_t type, uint32_t idx, void* userdata);
+    static void sinkInputInfoCallback (pa_context* ctx, const pa_sink_input_info* info, int eol, void* userdata);
 
     pa_mainloop* m_mainloop = nullptr;
     pa_mainloop_api* m_mainloopApi = nullptr;
     pa_context* m_context = nullptr;
+    /** Active audible sink-input indices belonging to other processes */
+    std::set<uint32_t> m_activeOtherStreams {};
     /** When the current connection attempt started */
     std::chrono::steady_clock::time_point m_connectStarted {};
     /** No new connection is attempted before this point, so a missing server isn't retried every frame */
     std::chrono::steady_clock::time_point m_nextConnectAttempt {};
     /** If the server couldn't be reached, so the failure is only logged once */
     bool m_unreachable = false;
+    /** Whether PA_SUBSCRIPTION_MASK_SINK_INPUT has been set up for the current context */
+    bool m_subscribed = false;
 };
 } // namespace WallpaperEngine::Audio::Drivers::Detectors

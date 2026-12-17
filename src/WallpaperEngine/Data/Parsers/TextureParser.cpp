@@ -68,25 +68,39 @@ MipmapSharedPtr TextureParser::parseMipmap (const BinaryReader& file, const Text
 	// this might be better named as mipmap_bytes_size instead of compressedSize
 	// as in uncompressed files this variable actually holds the file length
 	result->uncompressedSize = result->compressedSize;
+    } else if (result->compression != 1) {
+	sLog.exception ("Unsupported texture mipmap compression mode: ", result->compression);
     }
 
-    result->uncompressedData = std::unique_ptr<char[]> (new char[result->uncompressedSize]);
+    constexpr int kMaxMipmapBytes = 512 * 1024 * 1024;
+    if (result->uncompressedSize <= 0 || result->uncompressedSize > kMaxMipmapBytes) {
+	sLog.exception ("Invalid texture mipmap uncompressed size: ", result->uncompressedSize);
+    }
+
+    result->uncompressedData = std::unique_ptr<char[]> (new char[static_cast<size_t> (result->uncompressedSize)]);
 
     if (result->compression == 1) {
-	result->compressedData = std::unique_ptr<char[]> (new char[result->compressedSize]);
+	if (result->compressedSize <= 0 || result->compressedSize > kMaxMipmapBytes) {
+	    sLog.exception ("Invalid texture mipmap compressed size: ", result->compressedSize);
+	}
+
+	result->compressedData = std::unique_ptr<char[]> (new char[static_cast<size_t> (result->compressedSize)]);
 	// read the compressed data into the buffer
-	file.next (result->compressedData.get (), result->compressedSize);
+	file.next (result->compressedData.get (), static_cast<size_t> (result->compressedSize));
 	// finally decompress it
-	int bytes = LZ4_decompress_safe (
+	const int bytes = LZ4_decompress_safe (
 	    result->compressedData.get (), result->uncompressedData.get (), result->compressedSize,
 	    result->uncompressedSize
 	);
+
+	// Release compressed buffer immediately after decompression to avoid doubling texture RAM usage.
+	result->compressedData.reset ();
 
 	if (bytes < 0) {
 	    sLog.exception ("Cannot decompress texture data, LZ4_decompress_safe returned an error");
 	}
     } else {
-	file.next (result->uncompressedData.get (), result->uncompressedSize);
+	file.next (result->uncompressedData.get (), static_cast<size_t> (result->uncompressedSize));
     }
 
     return result;
@@ -267,9 +281,10 @@ void TextureParser::parseAnimations (Texture& header, const BinaryReader& file) 
     }
 
     // ensure gif width and height is right for TEXS0001, TEXS0002
-    if (header.animatedVersion == AnimatedVersion_TEXS0001 || header.animatedVersion == AnimatedVersion_TEXS0002) {
-	header.gifWidth = (*header.frames.begin ())->width1;
-	header.gifHeight = (*header.frames.begin ())->height1;
+    if (!header.frames.empty ()
+	&& (header.animatedVersion == AnimatedVersion_TEXS0001 || header.animatedVersion == AnimatedVersion_TEXS0002)) {
+	header.gifWidth = static_cast<uint32_t> (std::round (std::fabs (header.frames.front ()->width1)));
+	header.gifHeight = static_cast<uint32_t> (std::round (std::fabs (header.frames.front ()->height1)));
     }
 
     // Calculate spritesheet grid dimensions from animation frames
@@ -283,14 +298,14 @@ void TextureParser::parseAnimations (Texture& header, const BinaryReader& file) 
 	    const uint32_t cols = static_cast<uint32_t> (std::round (static_cast<double> (header.width) / frameWidth));
 	    const uint32_t rows
 		= static_cast<uint32_t> (std::round (static_cast<double> (header.height) / frameHeight));
-	    const uint32_t frameCount = static_cast<uint32_t> (header.frames.size ());
+	    const uint32_t totalFrames = static_cast<uint32_t> (header.frames.size ());
 
 	    // Only populate spritesheet metadata if the inferred grid can actually hold all frames
 	    // This prevents GIFs (where frameWidth == textureWidth) from being treated as 1×1 spritesheets
-	    if (cols > 0 && rows > 0 && cols * rows >= frameCount) {
+	    if (cols > 0 && rows > 0 && cols * rows >= totalFrames) {
 		header.spritesheetCols = cols;
 		header.spritesheetRows = rows;
-		header.spritesheetFrames = frameCount;
+		header.spritesheetFrames = totalFrames;
 
 		float totalDuration = 0.0f;
 		for (const auto& frame : header.frames) {

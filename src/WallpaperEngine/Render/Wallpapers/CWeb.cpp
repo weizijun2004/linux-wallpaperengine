@@ -39,8 +39,9 @@ CWeb::CWeb (
     this->m_renderHandler = new WebBrowser::CEF::RenderHandler (this);
 
     CefBrowserSettings browserSettings;
-    // documentaion says that 60 fps is maximum value
-    browserSettings.windowless_frame_rate = std::max (60, context.getApp ().getContext ().settings.render.maximumFPS);
+    // CEF off-screen rendering supports 1..60 fps
+    browserSettings.windowless_frame_rate
+	= std::clamp (context.getApp ().getContext ().settings.render.maximumFPS, 1, 60);
 
     this->m_client = new WebBrowser::CEF::BrowserClient (
 	this->m_renderHandler,
@@ -66,15 +67,30 @@ void CWeb::setSize (const int width, const int height) {
 	return;
     }
 
-    // reconfigure the texture
+    // reconfigure the texture and sync FBO/RenderHandler dimensions
     glBindTexture (GL_TEXTURE_2D, this->getWallpaperTexture ());
     glTexImage2D (
 	GL_TEXTURE_2D, 0, GL_RGBA8, this->getWidth (), this->getHeight (), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
     );
+    if (this->m_sceneFBO != nullptr) {
+	this->m_sceneFBO->updateResolution (
+	    static_cast<uint32_t> (this->m_width), static_cast<uint32_t> (this->m_height),
+	    static_cast<uint32_t> (this->m_width), static_cast<uint32_t> (this->m_height)
+	);
+    }
+    if (this->m_renderHandler) {
+	this->m_renderHandler->resetTextureSize ();
+    }
 
     // Notify cef that it was resized(maybe it's not even needed)
     if (this->m_browser) {
 	this->m_browser->GetHost ()->WasResized ();
+    }
+}
+
+void CWeb::setPause (const bool newState) {
+    if (this->m_browser) {
+	this->m_browser->GetHost ()->WasHidden (newState);
     }
 }
 
@@ -140,7 +156,7 @@ void CWeb::onPageLoaded () {
 	return;
     }
 
-    const int fps = std::max (60, this->getContext ().getApp ().getContext ().settings.render.maximumFPS);
+    const int fps = std::clamp (this->getContext ().getApp ().getContext ().settings.render.maximumFPS, 1, 60);
     const std::string propsDump = this->buildUserPropertiesJson ();
 
     std::ostringstream js;
@@ -212,7 +228,7 @@ void CWeb::renderFrame (const glm::ivec4& viewport) {
 }
 
 void CWeb::updateMouse (const glm::ivec4& viewport) {
-    if (!this->m_browser) {
+    if (!this->m_browser || viewport.z <= 0 || viewport.w <= 0) {
 	return;
     }
 
@@ -235,8 +251,16 @@ void CWeb::updateMouse (const glm::ivec4& viewport) {
     if (rightClick == WallpaperEngine::Input::MouseClickStatus::Clicked) {
 	evt.modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
     }
-    // Send mouse position to cef
-    this->m_browser->GetHost ()->SendMouseMoveEvent (evt, false);
+
+    // Only forward mouse-move IPC to Chromium when pointer position or button modifiers changed
+    if (!this->m_hasMouseState || evt.x != this->m_lastMouseX || evt.y != this->m_lastMouseY
+	|| evt.modifiers != this->m_lastMouseModifiers) {
+	this->m_browser->GetHost ()->SendMouseMoveEvent (evt, false);
+	this->m_hasMouseState = true;
+	this->m_lastMouseX = evt.x;
+	this->m_lastMouseY = evt.y;
+	this->m_lastMouseModifiers = evt.modifiers;
+    }
 
     // TODO: ANY OTHER MOUSE EVENTS TO SEND?
     if (leftClick != this->m_leftClick) {

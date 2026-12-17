@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "TextureProvider.h"
@@ -11,9 +12,17 @@ class CFBO final : public TextureProvider {
 public:
     CFBO (
 	std::string name, const TextureFormat format, const uint32_t flags, const float scale, uint32_t realWidth,
-	uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight
+	uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight, bool withDepth = false
     );
     ~CFBO () override;
+
+    /**
+     * Creates a non-owning TextureProvider view exposing `source`'s depth texture
+     * (used to provide `_rt_FullDepthBuffer` without duplicating VRAM).
+     */
+    [[nodiscard]] static std::shared_ptr<CFBO> createDepthView (std::string name, const CFBO& source);
+
+    void updateResolution (uint32_t realWidth, uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight);
 
     [[nodiscard]] const std::string& getName () const;
     [[nodiscard]] const float& getScale () const;
@@ -40,9 +49,13 @@ public:
     bool isReady () const override;
 
 private:
+    struct DepthViewTag { };
+    CFBO (DepthViewTag, std::string name, const CFBO& source);
+
     GLuint m_framebuffer = GL_NONE;
     GLuint m_depthbuffer = GL_NONE;
     GLuint m_texture = GL_NONE;
+    bool m_ownsResources = true;
     glm::vec4 m_resolution = {};
     float m_scale = 0;
     std::string m_name = "";

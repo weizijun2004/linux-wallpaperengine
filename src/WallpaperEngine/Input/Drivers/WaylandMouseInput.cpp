@@ -22,7 +22,7 @@ void WaylandMouseInput::update () {
 	return;
     }
 
-    if (m_waylandDriver.viewportInFocus && m_waylandDriver.viewportInFocus->rendering) {
+    if (m_waylandDriver.viewportInFocus) {
 	this->m_pos = m_waylandDriver.viewportInFocus->mousePos;
 	return;
     }
@@ -44,8 +44,8 @@ void WaylandMouseInput::update () {
 	    continue;
 	}
 
-	const double localX = globalCursor->x - viewport->position.x;
-	const double localY = globalCursor->y - viewport->position.y;
+	const double localX = globalCursor->x - viewport->globalPosition.x;
+	const double localY = globalCursor->y - viewport->globalPosition.y;
 	if (localX < 0.0 || localY < 0.0 || localX > viewport->size.x || localY > viewport->size.y) {
 	    continue;
 	}

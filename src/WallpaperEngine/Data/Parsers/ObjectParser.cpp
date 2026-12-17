@@ -236,14 +236,18 @@ ObjectParser::parseImage (const JSON& it, const Project& project, ObjectData bas
 
 	if (instanceTextures.has_value ()) {
 	    const auto parsed = TextureParser::parseTextureMap (*instanceTextures);
-	    firstPass.textures.insert (parsed.begin (), parsed.end ());
+	    for (const auto& [slot, tex] : parsed) {
+		firstPass.textures.insert_or_assign (slot, tex);
+	    }
 	}
 
 	const auto instanceUserTextures = instance->optional ("usertextures");
 
 	if (instanceUserTextures.has_value ()) {
 	    const auto parsed = TextureParser::parseTextureMap (*instanceUserTextures);
-	    firstPass.usertextures.insert (parsed.begin (), parsed.end ());
+	    for (const auto& [slot, tex] : parsed) {
+		firstPass.usertextures.insert_or_assign (slot, tex);
+	    }
 	}
     }
 
@@ -403,7 +407,7 @@ ParticleUniquePtr ObjectParser::parseParticle (const JSON& it, const Project& pr
 	    try {
 		particleJson
 		    = WallpaperEngine::Data::JSON::JSON::parse (project.assetLocator->readString (particleFile));
-	    } catch (std::runtime_error& e) {
+	    } catch (const std::exception& e) {
 		sLog.error ("Cannot load particle file: ", particleFile, " - ", e.what ());
 	    }
 	} else if (particleIt->is_object ()) {
@@ -529,7 +533,7 @@ ParticleUniquePtr ObjectParser::parseParticle (const JSON& it, const Project& pr
 		    .height = std::nullopt,
 		    .puppet = std::nullopt,
 		});
-	    } catch (std::runtime_error& e) {
+	    } catch (const std::exception& e) {
 		sLog.error ("Cannot load particle material: ", materialIt->get<std::string> (), " - ", e.what ());
 	    }
 	}

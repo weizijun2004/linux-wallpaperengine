@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION="${1:-1.0.0}"
-RELEASE="${2:-9}"
+RELEASE="${2:-10}"
 
 BUILD_DIR="${WORKSPACE_DIR}/build"
 
@@ -13,7 +13,15 @@ if [[ ! -f "${WORKSPACE_DIR}/src/External/glslang-WallpaperEngine/CMakeLists.txt
     git -C "${WORKSPACE_DIR}" submodule update --init --recursive
 fi
 
-if [[ ! -f "${BUILD_DIR}/Makefile" ]]; then
+NEED_CONFIGURE=0
+if [[ ! -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    NEED_CONFIGURE=1
+elif ! grep -q '^CMAKE_BUILD_TYPE:STRING=Release$' "${BUILD_DIR}/CMakeCache.txt"; then
+    echo "Existing build directory is not Release; reconfiguring for Release..."
+    NEED_CONFIGURE=1
+fi
+
+if [[ "${NEED_CONFIGURE}" -eq 1 ]]; then
     cmake -S "${WORKSPACE_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
 fi
 

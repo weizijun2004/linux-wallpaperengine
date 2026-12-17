@@ -27,7 +27,9 @@ public:
 	const ShaderConstantMap& constants, const TextureMap& passTextures, const TextureMap& overrideTextures,
 	const ComboMap& combos, const ComboMap& overrideCombos
     );
-    ~ShaderUnit () = default;
+    ~ShaderUnit ();
+    ShaderUnit (const ShaderUnit&) = delete;
+    ShaderUnit& operator= (const ShaderUnit&) = delete;
 
     /**
      * Links this shader unit with another unit so they're treated as one
@@ -177,7 +179,7 @@ private:
     /**
      * The shader unit this unit is linked to
      */
-    const ShaderUnit* m_link;
+    const ShaderUnit* m_link = nullptr;
     /**
      * The container to source files from
      */

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 from typing import Callable
 
@@ -10,7 +11,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, Gtk, Pango, PangoCairo
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
 from models import MonitorInfo
 from widgets import load_cover_pixbuf, pixbuf_to_cairo_surface
@@ -62,6 +63,9 @@ class MonitorMap(Gtk.DrawingArea):
         self._assigned_titles: dict[str, str] = {}  # monitor_name -> wallpaper title
         self._running_monitors: set[str] = set()
         self._surface_cache: dict[str, cairo.ImageSurface | None] = {}
+        self._loading_paths: set[str] = set()
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wp-monmap")
+        self._closed = False
         self._hit_rects: list[tuple[str, float, float, float, float]] = []
 
         self.set_content_height(150)
@@ -102,15 +106,46 @@ class MonitorMap(Gtk.DrawingArea):
         self._assigned_previews = dict(assigned_previews)
         self._assigned_titles = dict(assigned_titles)
         self._running_monitors = set(running_monitors)
+
+        active_paths = {p for p in self._assigned_previews.values() if p}
+        if len(self._surface_cache) > 16:
+            for cached_path in list(self._surface_cache):
+                if cached_path not in active_paths:
+                    self._surface_cache.pop(cached_path, None)
+
+        for preview_path in active_paths:
+            if preview_path not in self._surface_cache and preview_path not in self._loading_paths:
+                self._loading_paths.add(preview_path)
+                self._executor.submit(self._load_surface_worker, preview_path)
+
         self.queue_draw()
 
+    def _load_surface_worker(self, preview_path: str) -> None:
+        if self._closed:
+            return
+        pb = load_cover_pixbuf(preview_path, 320, 200)
+        surf = pixbuf_to_cairo_surface(pb) if pb is not None else None
+        if self._closed:
+            return
+
+        def _apply() -> bool:
+            self._loading_paths.discard(preview_path)
+            if not self._closed:
+                self._surface_cache[preview_path] = surf
+                self.queue_draw()
+            return False
+
+        GLib.idle_add(_apply)
+
     def _get_surface(self, preview_path: str) -> cairo.ImageSurface | None:
+        # Never perform synchronous disk I/O or PNG decoding inside _on_draw().
         if not preview_path:
             return None
-        if preview_path not in self._surface_cache:
-            pb = load_cover_pixbuf(preview_path, 320, 200)
-            self._surface_cache[preview_path] = pixbuf_to_cairo_surface(pb) if pb else None
-        return self._surface_cache[preview_path]
+        return self._surface_cache.get(preview_path)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _hit_test(self, px: float, py: float) -> str:
         for name, rx, ry, rw, rh in self._hit_rects:

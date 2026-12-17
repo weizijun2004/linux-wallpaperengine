@@ -2,6 +2,7 @@
 
 #include "PlaybackRecorder.h"
 #include "kiss_fftr.h"
+#include <chrono>
 #include <pulse/pulseaudio.h>
 #include <string>
 
@@ -16,13 +17,13 @@ public:
      * Struct that contains all the required data for the PulseAudio callbacks
      */
     struct PulseAudioData {
-	kiss_fftr_cfg kisscfg;
-	uint8_t* audioBuffer;
-	uint8_t* audioBufferTmp;
-	size_t currentWritePointer;
-	bool fullFrameReady;
-	pa_stream* captureStream;
-	std::string monitorName;
+	kiss_fftr_cfg kisscfg = nullptr;
+	uint8_t* audioBuffer = nullptr;
+	uint8_t* audioBufferTmp = nullptr;
+	size_t currentWritePointer = 0;
+	bool fullFrameReady = false;
+	pa_stream* captureStream = nullptr;
+	std::string monitorName {};
     };
 
     PulseAudioPlaybackRecorder ();
@@ -31,10 +32,18 @@ public:
     void update () override;
 
 private:
-    pa_mainloop* m_mainloop;
-    pa_mainloop_api* m_mainloopApi;
-    pa_context* m_context;
+    void connect ();
+    void disconnect ();
+    void connectionFailed ();
+    [[nodiscard]] bool isConnected () const;
+
+    pa_mainloop* m_mainloop = nullptr;
+    pa_mainloop_api* m_mainloopApi = nullptr;
+    pa_context* m_context = nullptr;
     PulseAudioData m_captureData;
+    std::chrono::steady_clock::time_point m_connectStarted {};
+    std::chrono::steady_clock::time_point m_nextConnectAttempt {};
+    bool m_unreachable = false;
 
     float m_audioFFTbuffer[WAVE_BUFFER_SIZE] = { 0.0f };
     kiss_fft_cpx m_FFTinfo[WAVE_BUFFER_SIZE / 2 + 1] = { { .r = 0.0f, .i = 0.0f } };

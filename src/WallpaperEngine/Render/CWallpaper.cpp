@@ -7,6 +7,9 @@
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 
+#include <algorithm>
+#include <string>
+
 using namespace WallpaperEngine::Render;
 
 CWallpaper::CWallpaper (
@@ -29,7 +32,7 @@ CWallpaper::CWallpaper (
 
     glGenBuffers (1, &this->m_texCoordBuffer);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texCoordBuffer);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (texCoords), texCoords, GL_STATIC_DRAW);
+    glBufferData (GL_ARRAY_BUFFER, sizeof (texCoords), texCoords, GL_DYNAMIC_DRAW);
 
     glGenBuffers (1, &this->m_positionBuffer);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_positionBuffer);
@@ -37,23 +40,24 @@ CWallpaper::CWallpaper (
 }
 
 CWallpaper::~CWallpaper () {
-    // destroy shader programs
-    GLuint attachedShaders[2];
-    GLsizei attachedCount = 0;
-
-    // destroy shaders (we only attach 2 to each program)
-    glGetAttachedShaders (this->m_shader, 2, &attachedCount, attachedShaders);
-
-    for (auto i = 0; i < attachedCount; i++) {
-	glDeleteShader (attachedShaders[i]);
+    if (this->m_shader != GL_NONE) {
+	glDeleteProgram (this->m_shader);
+	this->m_shader = GL_NONE;
     }
 
-    glDeleteProgram (this->m_shader);
-
     // destroy used buffers
-    glDeleteBuffers (1, &this->m_texCoordBuffer);
-    glDeleteBuffers (1, &this->m_positionBuffer);
-    glDeleteVertexArrays (1, &this->m_vaoBuffer);
+    if (this->m_texCoordBuffer != GL_NONE) {
+	glDeleteBuffers (1, &this->m_texCoordBuffer);
+	this->m_texCoordBuffer = GL_NONE;
+    }
+    if (this->m_positionBuffer != GL_NONE) {
+	glDeleteBuffers (1, &this->m_positionBuffer);
+	this->m_positionBuffer = GL_NONE;
+    }
+    if (this->m_vaoBuffer != GL_NONE) {
+	glDeleteVertexArrays (1, &this->m_vaoBuffer);
+	this->m_vaoBuffer = GL_NONE;
+    }
 }
 
 const AssetLocator& CWallpaper::getAssetLocator () const { return *this->m_wallpaperData.project.assetLocator; }
@@ -83,24 +87,25 @@ void CWallpaper::setupShaders () {
     glCompileShader (vertexShaderID);
 
     GLint result = GL_FALSE;
-    int infoLogLength = 0;
+    GLint infoLogLength = 0;
 
     // ensure the vertex shader was correctly compiled
     glGetShaderiv (vertexShaderID, GL_COMPILE_STATUS, &result);
     glGetShaderiv (vertexShaderID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
-	// get information about the error
-	glGetShaderInfoLog (vertexShaderID, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	std::string logBuffer (static_cast<size_t> (infoLogLength), '\0');
+	glGetShaderInfoLog (vertexShaderID, infoLogLength, nullptr, logBuffer.data ());
+	const std::string message (logBuffer.c_str ());
+	if (result == GL_FALSE) {
+	    glDeleteShader (vertexShaderID);
+	    sLog.exception (message);
+	} else {
+	    sLog.error (message);
+	}
+    } else if (result == GL_FALSE) {
+	glDeleteShader (vertexShaderID);
+	sLog.exception ("Failed to compile wallpaper vertex shader");
     }
 
     // reserve shaders in OpenGL
@@ -122,22 +127,25 @@ void CWallpaper::setupShaders () {
     result = GL_FALSE;
     infoLogLength = 0;
 
-    // ensure the vertex shader was correctly compiled
+    // ensure the fragment shader was correctly compiled
     glGetShaderiv (fragmentShaderID, GL_COMPILE_STATUS, &result);
     glGetShaderiv (fragmentShaderID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
-	// get information about the error
-	glGetShaderInfoLog (fragmentShaderID, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	std::string logBuffer (static_cast<size_t> (infoLogLength), '\0');
+	glGetShaderInfoLog (fragmentShaderID, infoLogLength, nullptr, logBuffer.data ());
+	const std::string message (logBuffer.c_str ());
+	if (result == GL_FALSE) {
+	    glDeleteShader (vertexShaderID);
+	    glDeleteShader (fragmentShaderID);
+	    sLog.exception (message);
+	} else {
+	    sLog.error (message);
+	}
+    } else if (result == GL_FALSE) {
+	glDeleteShader (vertexShaderID);
+	glDeleteShader (fragmentShaderID);
+	sLog.exception ("Failed to compile wallpaper fragment shader");
     }
 
     // create the final program
@@ -154,20 +162,31 @@ void CWallpaper::setupShaders () {
     glGetProgramiv (this->m_shader, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
-	// get information about the error
-	glGetProgramInfoLog (this->m_shader, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	std::string logBuffer (static_cast<size_t> (infoLogLength), '\0');
+	glGetProgramInfoLog (this->m_shader, infoLogLength, nullptr, logBuffer.data ());
+	const std::string message (logBuffer.c_str ());
+	if (result == GL_FALSE) {
+	    glDetachShader (this->m_shader, vertexShaderID);
+	    glDetachShader (this->m_shader, fragmentShaderID);
+	    glDeleteShader (vertexShaderID);
+	    glDeleteShader (fragmentShaderID);
+	    glDeleteProgram (this->m_shader);
+	    this->m_shader = GL_NONE;
+	    sLog.exception (message);
+	} else {
+	    sLog.error (message);
+	}
+    } else if (result == GL_FALSE) {
+	glDetachShader (this->m_shader, vertexShaderID);
+	glDetachShader (this->m_shader, fragmentShaderID);
+	glDeleteShader (vertexShaderID);
+	glDeleteShader (fragmentShaderID);
+	glDeleteProgram (this->m_shader);
+	this->m_shader = GL_NONE;
+	sLog.exception ("Failed to link wallpaper shader program");
     }
 
-    // after being liked shaders can be dettached and deleted
+    // after being linked shaders can be detached and deleted
     glDetachShader (this->m_shader, vertexShaderID);
     glDetachShader (this->m_shader, fragmentShaderID);
 
@@ -205,6 +224,14 @@ void CWallpaper::render (
     const glm::ivec4 sceneViewport = this->m_spanInfo.has_value ()
 	? glm::ivec4 { 0, 0, this->m_spanInfo->totalBounds.z, this->m_spanInfo->totalBounds.w }
 	: viewport;
+
+    // Ensure UVs are valid BEFORE renderFrame() so CScene::updateMouse() has accurate
+    // cropping bounds even on frame 0.
+    if (this->m_spanInfo.has_value ()) {
+	this->updateUVs (this->m_spanInfo->totalBounds, vflip);
+    } else {
+	this->updateUVs (viewport, vflip);
+    }
 
 #if !NDEBUG
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, "Rendering scene");
@@ -269,7 +296,7 @@ void CWallpaper::render (
 	vend = uvs.vend;
     }
 
-    const GLfloat texCoords[] = {
+    const std::array<GLfloat, 12> texCoords = {
 	ustart, vstart, uend, vstart, ustart, vend, ustart, vend, uend, vstart, uend, vend,
     };
 
@@ -290,7 +317,11 @@ void CWallpaper::render (
     // set uniforms and attribs
     glEnableVertexAttribArray (this->a_TexCoord);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texCoordBuffer);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (texCoords), texCoords, GL_STATIC_DRAW);
+    if (!this->m_hasUploadedTexCoords || texCoords != this->m_lastTexCoords) {
+	glBufferData (GL_ARRAY_BUFFER, sizeof (texCoords), texCoords.data (), GL_DYNAMIC_DRAW);
+	this->m_lastTexCoords = texCoords;
+	this->m_hasUploadedTexCoords = true;
+    }
     glVertexAttribPointer (this->a_TexCoord, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
 
     glEnableVertexAttribArray (this->a_Position);
@@ -309,15 +340,21 @@ void CWallpaper::render (
 
 void CWallpaper::setPause (bool newState) { }
 
-void CWallpaper::setupFramebuffers () {
-    const uint32_t width = this->getWidth ();
-    const uint32_t height = this->getHeight ();
+void CWallpaper::setupFramebuffers (const bool withDepth) {
+    const uint32_t width = static_cast<uint32_t> (std::max (1, this->getWidth ()));
+    const uint32_t height = static_cast<uint32_t> (std::max (1, this->getHeight ()));
     const uint32_t clamp = this->m_state.getClampingMode ();
 
     // create framebuffer for the scene
     this->m_sceneFBO = this->create (
-	"_rt_FullFrameBuffer", TextureFormat_ARGB8888, clamp, 1.0, { width, height }, { width, height }
+	"_rt_FullFrameBuffer", TextureFormat_ARGB8888, clamp, 1.0, { width, height }, { width, height }, withDepth
     );
+
+    if (withDepth && this->m_sceneFBO->getDepthbuffer () != GL_NONE) {
+	this->registerFBO (
+	    "_rt_FullDepthBuffer", CFBO::createDepthView ("_rt_FullDepthBuffer", *this->m_sceneFBO)
+	);
+    }
 
     this->alias ("_rt_MipMappedFrameBuffer", "_rt_FullFrameBuffer");
 }

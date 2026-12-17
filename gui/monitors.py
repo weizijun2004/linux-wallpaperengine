@@ -678,32 +678,35 @@ def detect_monitors_gdk() -> list[MonitorInfo]:
         return []
 
 
-def detect_monitors_wayland() -> list[MonitorInfo]:
+def detect_monitors_wayland(*, allow_gdk: bool = True) -> list[MonitorInfo]:
     """Detect active outputs on Wayland across compositors without touching XWayland xrandr."""
-    for detector in (
+    detectors = [
         detect_monitors_niri,
         detect_monitors_hyprland,
         detect_monitors_sway,
         detect_monitors_wlr_randr,
-        detect_monitors_gdk,
-        detect_monitors_drm_sysfs,
-    ):
+    ]
+    if allow_gdk:
+        detectors.append(detect_monitors_gdk)
+    detectors.append(detect_monitors_drm_sysfs)
+    for detector in detectors:
         monitors = detector()
         if monitors:
             return monitors
     return []
 
 
-def detect_monitors() -> list[MonitorInfo]:
+def detect_monitors(*, allow_gdk: bool = True) -> list[MonitorInfo]:
     if is_wayland_session():
-        monitors = detect_monitors_wayland()
+        monitors = detect_monitors_wayland(allow_gdk=allow_gdk)
         if monitors:
             return monitors
     else:
         monitors = detect_monitors_xrandr()
         if monitors:
             return monitors
-        monitors = detect_monitors_gdk()
-        if monitors:
-            return monitors
+        if allow_gdk:
+            monitors = detect_monitors_gdk()
+            if monitors:
+                return monitors
     return [MonitorInfo(name="DP-1", width=1920, height=1080, x=0, y=0, primary=True)]

@@ -4,6 +4,7 @@
 
 #include <mpv/render_gl.h>
 #include <mpv/stream_cb.h>
+#include <vector>
 
 using namespace WallpaperEngine::VideoPlayback::MPV;
 
@@ -122,9 +123,11 @@ void GLPlayer::clearPaused () {
 
 void GLPlayer::render () const {
     // rendering should only happen if the texture is in use
-    if (this->m_handle == nullptr) {
+    if (this->m_handle == nullptr || this->m_renderContext == nullptr) {
 	return;
     }
+
+    bool reconfigured = false;
 
     // read all the events available
     while (true) {
@@ -138,7 +141,7 @@ void GLPlayer::render () const {
 	    continue;
 	}
 
-	int64_t width, height;
+	int64_t width = 0, height = 0;
 
 	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0) {
 	    continue;
@@ -148,7 +151,7 @@ void GLPlayer::render () const {
 	    continue;
 	}
 
-	if (width < 0 || height < 0) {
+	if (width <= 0 || height <= 0) {
 	    continue;
 	}
 
@@ -157,6 +160,14 @@ void GLPlayer::render () const {
 	// reconfigure the texture
 	glBindTexture (GL_TEXTURE_2D, this->m_outputTexture);
 	glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, this->m_width, this->m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	reconfigured = true;
+    }
+
+    // Only invoke mpv's GL shader pipeline when a new decoded frame (or redraw) is ready,
+    // or right after the backing texture was reallocated on video reconfig.
+    const uint64_t updateFlags = mpv_render_context_update (this->m_renderContext);
+    if (!reconfigured && (updateFlags & MPV_RENDER_UPDATE_FRAME) == 0) {
+	return;
     }
 
     // render the next
@@ -189,6 +200,9 @@ void GLPlayer::prepareGL () {
 	return;
     }
 
+    GLint previousFbo = 0;
+    glGetIntegerv (GL_FRAMEBUFFER_BINDING, &previousFbo);
+
     glGenFramebuffers (1, &this->m_fbo);
     glBindFramebuffer (GL_FRAMEBUFFER, this->m_fbo);
     glBindTexture (GL_TEXTURE_2D, this->m_outputTexture);
@@ -198,13 +212,17 @@ void GLPlayer::prepareGL () {
     glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, this->m_outputTexture, 0);
     glDrawBuffers (1, drawBuffers);
 
-    // ensure first framebuffer is okay
+    // ensure framebuffer is complete
     if (glCheckFramebufferStatus (GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+	glBindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (previousFbo));
+	glDeleteFramebuffers (1, &this->m_fbo);
+	this->m_fbo = GL_NONE;
 	sLog.exception ("Framebuffers are not properly set");
     }
 
-    // clear the framebuffer
+    // clear the framebuffer and restore previous binding
     glClear (GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (previousFbo));
 }
 
 void GLPlayer::init () {
@@ -227,9 +245,13 @@ void GLPlayer::init () {
     mpv_set_option_string (this->m_handle, "fbo-format", "rgba8");
     mpv_set_option_string (this->m_handle, "vo", "libmpv");
     mpv_set_option_string (this->m_handle, "profile", "fast");
+    // Upgrade scaling beyond fast-profile bilinear for sharper wallpapers at minimal GPU cost
+    mpv_set_option_string (this->m_handle, "scale", "spline36");
+    mpv_set_option_string (this->m_handle, "dscale", "mitchell");
     mpv_set_option_string (this->m_handle, "untimed", this->m_untimed ? "yes" : "no");
 
     if (mpv_initialize (this->m_handle) < 0) {
+	this->stop ();
 	sLog.exception ("Could not initialize mpv context");
     }
 
@@ -239,13 +261,22 @@ void GLPlayer::init () {
     mpv_set_property_string (this->m_handle, "loop", "inf");
     mpv_set_property (this->m_handle, "volume", MPV_FORMAT_DOUBLE, &this->m_volume);
 
-    // initialize gl context for mpv
+    // initialize gl context for mpv, passing native Wayland/X11 display for zero-copy hwdec interop
     mpv_opengl_init_params gl_init_params { get_proc_address, this };
-    mpv_render_param params[] { { MPV_RENDER_PARAM_API_TYPE, const_cast<char*> (MPV_RENDER_API_TYPE_OPENGL) },
-				{ MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init_params },
-				{ MPV_RENDER_PARAM_INVALID, nullptr } };
+    std::vector<mpv_render_param> params;
+    params.push_back ({ MPV_RENDER_PARAM_API_TYPE, const_cast<char*> (MPV_RENDER_API_TYPE_OPENGL) });
+    params.push_back ({ MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init_params });
 
-    if (mpv_render_context_create (&this->m_renderContext, this->m_handle, params) < 0) {
+    const auto& driver = this->getContext ().getDriver ();
+    if (void* wlDisplay = driver.getWaylandDisplay (); wlDisplay != nullptr) {
+	params.push_back ({ MPV_RENDER_PARAM_WL_DISPLAY, wlDisplay });
+    } else if (void* x11Display = driver.getX11Display (); x11Display != nullptr) {
+	params.push_back ({ MPV_RENDER_PARAM_X11_DISPLAY, x11Display });
+    }
+    params.push_back ({ MPV_RENDER_PARAM_INVALID, nullptr });
+
+    if (mpv_render_context_create (&this->m_renderContext, this->m_handle, params.data ()) < 0) {
+	this->stop ();
 	sLog.exception ("Failed to initialize MPV's GL context");
     }
 

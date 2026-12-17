@@ -101,5 +101,9 @@ public:
      * Allows the texture contents to be updated (for example, for video textures)
      */
     virtual void update () const = 0;
+    /**
+     * Pauses or resumes dynamic texture playback (e.g. embedded video textures during fullscreen pause).
+     */
+    virtual void setPause (bool) const { }
 };
 } // namespace WallpaperEngine::Render

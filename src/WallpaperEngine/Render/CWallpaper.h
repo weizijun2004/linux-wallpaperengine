@@ -2,6 +2,7 @@
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
+#include <array>
 #include <optional>
 
 #include "WallpaperEngine/Audio/AudioContext.h"
@@ -157,14 +158,14 @@ protected:
     /**
      * Setups OpenGL's framebuffers for ping-pong and scene rendering
      */
-    void setupFramebuffers ();
+    void setupFramebuffers (bool withDepth = false);
 
     const Wallpaper& m_wallpaperData;
 
     [[nodiscard]] const Wallpaper& getWallpaperData () const;
 
     /** The FBO used for scene output */
-    std::shared_ptr<const CFBO> m_sceneFBO = nullptr;
+    std::shared_ptr<CFBO> m_sceneFBO = nullptr;
 
     GLuint m_vaoBuffer = GL_NONE;
 
@@ -181,8 +182,6 @@ private:
     GLuint m_destFramebuffer = GL_NONE;
     /** Setups OpenGL's shaders for this wallpaper backbuffer */
     void setupShaders ();
-    /** List of FBOs registered for this wallpaper */
-    std::map<std::string, std::shared_ptr<const CFBO>> m_fbos = {};
     /** Audio context that is using this wallpaper */
     AudioContext& m_audioContext;
     /** Current Wallpaper state */
@@ -191,5 +190,8 @@ private:
     std::optional<SpanInfo> m_spanInfo = std::nullopt;
     /** Frame counter to avoid redundant renderFrame calls when shared across viewports */
     uint32_t m_lastRenderedFrame = UINT32_MAX;
+    /** Cached fullscreen quad UVs so static frames avoid redundant glBufferData stalls */
+    bool m_hasUploadedTexCoords = false;
+    std::array<GLfloat, 12> m_lastTexCoords = {};
 };
 } // namespace WallpaperEngine::Render

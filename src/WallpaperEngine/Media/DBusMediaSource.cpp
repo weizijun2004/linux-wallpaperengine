@@ -58,6 +58,13 @@ DBusHandlerResult dbus_message_filter (DBusConnection* connection, DBusMessage* 
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
+namespace {
+constexpr const char* kPropertiesChangedMatch
+    = "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'";
+constexpr const char* kNameOwnerChangedMatch
+    = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+} // namespace
+
 DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval) :
     MediaSource (updateInterval), m_connection (nullptr) {
     DBusError err;
@@ -73,18 +80,13 @@ DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval) :
 
     dbus_error_free (&err);
 
+    // Prevent a session bus restart/disconnect from terminating the entire wallpaper process with _exit(1).
+    dbus_connection_set_exit_on_disconnect (this->m_connection, FALSE);
+
     dbus_connection_add_filter (this->m_connection, dbus_message_filter, this, nullptr);
 
-    dbus_bus_add_match (
-	this->m_connection,
-	"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
-	nullptr
-    );
-    dbus_bus_add_match (
-	this->m_connection,
-	"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-	nullptr
-    );
+    dbus_bus_add_match (this->m_connection, kPropertiesChangedMatch, nullptr);
+    dbus_bus_add_match (this->m_connection, kNameOwnerChangedMatch, nullptr);
 
     dbus_connection_flush (this->m_connection);
 
@@ -92,13 +94,25 @@ DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval) :
     this->initialStatusFetch ();
 }
 
-DBusMediaSource::~DBusMediaSource () {
-    if (this->m_connection != nullptr) {
-	dbus_connection_remove_filter (this->m_connection, dbus_message_filter, this);
-	dbus_connection_unref (this->m_connection);
-	this->m_connection = nullptr;
+void DBusMediaSource::disconnect () {
+    if (this->m_connection == nullptr) {
+	return;
     }
+
+    if (dbus_connection_get_is_connected (this->m_connection)) {
+	dbus_bus_remove_match (this->m_connection, kPropertiesChangedMatch, nullptr);
+	dbus_bus_remove_match (this->m_connection, kNameOwnerChangedMatch, nullptr);
+	dbus_connection_flush (this->m_connection);
+    }
+
+    dbus_connection_remove_filter (this->m_connection, dbus_message_filter, this);
+    dbus_connection_unref (this->m_connection);
+    this->m_connection = nullptr;
+    this->m_pendingPlayerRefresh = false;
+    this->m_pendingMetadataFetch = false;
 }
+
+DBusMediaSource::~DBusMediaSource () { this->disconnect (); }
 
 bool DBusMediaSource::matchesCurrentPlayer (const char* sender) const {
     if (sender == nullptr || sender[0] == '\0') {
@@ -239,18 +253,11 @@ void DBusMediaSource::handleNameOwnerChanged (DBusMessage* message) {
 	if (wasCurrent) {
 	    this->m_currentPlayer.reset ();
 	    this->m_currentPlayerOwner.reset ();
-	    this->detectPlayer ();
-	    if (this->m_currentPlayer.has_value ()) {
-		this->initialStatusFetch ();
-	    } else {
-		this->clearMediaState ();
-	    }
+	    // Defer blocking D-Bus queries until after dbus_connection_dispatch() exits the filter callback.
+	    this->m_pendingPlayerRefresh = true;
 	}
     } else if (!this->m_currentPlayer.has_value ()) {
-	this->detectPlayer ();
-	if (this->m_currentPlayer.has_value ()) {
-	    this->initialStatusFetch ();
-	}
+	this->m_pendingPlayerRefresh = true;
     }
 }
 
@@ -360,7 +367,7 @@ void DBusMediaSource::handlePropertiesChanged (DBusMessage* message) {
     }
 
     if (switchedPlayer && !hasMetadataEntry && this->m_currentPlayer.has_value ()) {
-	this->initialStatusFetch ();
+	this->m_pendingMetadataFetch = true;
     }
 }
 
@@ -534,13 +541,35 @@ void DBusMediaSource::update () {
 	return;
     }
 
-    this->MediaSource::update ();
-
-    // drain any dbus events
-    dbus_connection_read_write (this->m_connection, 0);
+    // Drain any dbus events; FALSE indicates the session bus disconnected.
+    if (!dbus_connection_read_write (this->m_connection, 0)) {
+	sLog.error ("DBus session connection closed; disabling media integration");
+	this->disconnect ();
+	this->m_currentPlayer.reset ();
+	this->m_currentPlayerOwner.reset ();
+	this->clearMediaState ();
+	return;
+    }
 
     while (dbus_connection_dispatch (this->m_connection) == DBUS_DISPATCH_DATA_REMAINS)
 	;
+
+    if (this->m_pendingPlayerRefresh) {
+	this->m_pendingPlayerRefresh = false;
+	this->detectPlayer ();
+	if (this->m_currentPlayer.has_value ()) {
+	    this->m_pendingMetadataFetch = true;
+	} else {
+	    this->clearMediaState ();
+	}
+    }
+
+    if (this->m_pendingMetadataFetch) {
+	this->m_pendingMetadataFetch = false;
+	this->initialStatusFetch ();
+    }
+
+    this->MediaSource::update ();
 }
 
 DBusMessage* DBusMediaSource::dbusMessage (
@@ -705,8 +734,8 @@ void DBusMediaSource::performUpdate () {
 	return;
     }
 
-    // nothing to do if no player is detected
-    if (!this->m_currentPlayer.has_value ()) {
+    // Only poll Position while actively playing (avoid unnecessary D-Bus roundtrips when paused/stopped).
+    if (!this->m_currentPlayer.has_value () || this->m_mediaInfo.playbackState != PlaybackState::Playing) {
 	return;
     }
 
@@ -718,7 +747,9 @@ void DBusMediaSource::performUpdate () {
 
     if (reply == nullptr) {
 	if (errName == "org.freedesktop.DBus.Error.ServiceUnknown"
-	    || errName == "org.freedesktop.DBus.Error.NameHasNoOwner") {
+	    || errName == "org.freedesktop.DBus.Error.NameHasNoOwner"
+	    || errName == "org.freedesktop.DBus.Error.UnknownObject"
+	    || errName == "org.freedesktop.DBus.Error.NoReply") {
 	    this->m_currentPlayer.reset ();
 	    this->m_currentPlayerOwner.reset ();
 	    this->detectPlayer ();

@@ -10,7 +10,7 @@ void TestingCustomGLFWErrorHandler (int errorCode, const char* reason) {
 }
 
 TestingOpenGLDriver::TestingOpenGLDriver (ApplicationContext& context, WallpaperApplication& app) :
-    m_mouseInput (), VideoDriver (app, m_mouseInput), m_context (context) {
+    VideoDriver (app, m_mouseInput), m_context (context), m_mouseInput () {
     glfwSetErrorCallback (TestingCustomGLFWErrorHandler);
 
     // initialize glfw
@@ -90,11 +90,9 @@ glm::ivec2 TestingOpenGLDriver::getFramebufferSize () const {
     return size;
 }
 
-uint32_t TestingOpenGLDriver::getFrameCounter () const { return this->m_frameCounter; }
-void TestingOpenGLDriver::dispatchEventQueue () {
-    static float startTime, endTime, minimumTime = 1.0f / this->m_context.settings.render.maximumFPS;
-    // get the start time of the frame
-    startTime = this->getRenderTime ();
+void TestingOpenGLDriver::processEvents () { glfwPollEvents (); }
+
+void TestingOpenGLDriver::renderFrame () {
     // clear the screen
     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -118,23 +116,13 @@ void TestingOpenGLDriver::dispatchEventQueue () {
 	    );
 	}
 
-	GLenum error = glGetError ();
-
-	if (error != GL_NO_ERROR) {
+	if (const GLenum error = glGetError (); error != GL_NO_ERROR) {
 	    sLog.exception ("OpenGL error when reading texture ", error);
 	}
     }
 
-    // TODO: FRAMETIME CONTROL SHOULD GO BACK TO THE CWALLPAPAERAPPLICATION ONCE ACTUAL PARTICLES ARE IMPLEMENTED
-    // TODO: AS THOSE, MORE THAN LIKELY, WILL REQUIRE OF A DIFFERENT PROCESSING RATE
     // update the output with the given image
     this->m_output->updateRender ();
-    // do buffer swapping first
+    // do buffer swapping
     glfwSwapBuffers (this->m_window);
-    // poll for events
-    glfwPollEvents ();
-    // increase frame counter
-    this->m_frameCounter++;
-    // get the end time of the frame
-    endTime = this->getRenderTime ();
 }

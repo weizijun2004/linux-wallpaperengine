@@ -49,6 +49,18 @@ void CVideo::renderFrame (const glm::ivec4& viewport) {
     }
 
     this->m_player->render ();
+
+    // Keep _rt_FullFrameBuffer metadata in sync after MPV_EVENT_VIDEO_RECONFIG resizes the texture
+    const int videoWidth = this->m_player->getWidth ();
+    const int videoHeight = this->m_player->getHeight ();
+    if (this->m_sceneFBO != nullptr && videoWidth > 0 && videoHeight > 0
+	&& (this->m_sceneFBO->getRealWidth () != static_cast<uint32_t> (videoWidth)
+	    || this->m_sceneFBO->getRealHeight () != static_cast<uint32_t> (videoHeight))) {
+	this->m_sceneFBO->updateResolution (
+	    static_cast<uint32_t> (videoWidth), static_cast<uint32_t> (videoHeight),
+	    static_cast<uint32_t> (videoWidth), static_cast<uint32_t> (videoHeight)
+	);
+    }
 }
 
 const Data::Model::Video& CVideo::getVideo () const { return *this->getWallpaperData ().as<Data::Model::Video> (); }

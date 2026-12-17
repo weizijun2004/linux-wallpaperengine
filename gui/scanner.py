@@ -28,7 +28,7 @@ def _load_res_cache() -> dict[str, dict[str, int]]:
 def _save_res_cache(cache: dict[str, dict[str, int]]) -> None:
     try:
         _RES_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _RES_CACHE_FILE.with_suffix(".json.tmp")
+        tmp = _RES_CACHE_FILE.with_name(f".{_RES_CACHE_FILE.name}.tmp.{os.getpid()}")
         tmp.write_text(json.dumps(cache), encoding="utf-8")
         os.replace(tmp, _RES_CACHE_FILE)
     except Exception:
@@ -155,12 +155,18 @@ def _probe_mp4_dimensions_fast(video_path: Path) -> tuple[int, int] | None:
                         if ttype == b"tkhd" and tend - tstart >= 84:
                             fh.seek(tstart)
                             ver = fh.read(1)[0]
+                            mat_off = 52 if ver == 1 else 40
                             off = 88 if ver == 1 else 76
                             if tend - tstart >= off + 8:
+                                fh.seek(tstart + mat_off)
+                                ma, mb, _mu, mc, md = struct.unpack(">iiiii", fh.read(20))
                                 fh.seek(tstart + off)
                                 raw_w, raw_h = struct.unpack(">II", fh.read(8))
                                 w = raw_w >> 16
                                 h = raw_h >> 16
+                                # Swap width/height when tkhd matrix encodes a 90/270-degree rotation
+                                if ma == 0 and md == 0 and (mb != 0 or mc != 0):
+                                    w, h = h, w
                         elif ttype == b"mdia":
                             for mtype, mstart, mend in _iter_boxes(tstart, tend):
                                 if mtype == b"hdlr" and mend - mstart >= 12:
@@ -421,7 +427,7 @@ def _parse_wallpaper_dir(wp_dir: Path, source_root: str) -> WallpaperItem | None
     if not proj_file.is_file():
         return None
     try:
-        data = json.loads(proj_file.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(proj_file.read_text(encoding="utf-8-sig", errors="replace"))
     except Exception:
         return None
     if not isinstance(data, dict):

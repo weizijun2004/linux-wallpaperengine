@@ -10,8 +10,10 @@
 
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
+#include <algorithm>
 #include <ranges>
 
 extern float g_Time;
@@ -83,8 +85,8 @@ CScene::CScene (
 	this->m_camera->setOrthogonalProjection (width, height);
     }
 
-    // setup framebuffers here as they're required for the scene setup
-    this->setupFramebuffers ();
+    // setup framebuffers here as they're required for the scene setup (with depth buffer for 3D & _rt_FullDepthBuffer)
+    this->setupFramebuffers (true);
 
     const uint32_t sceneWidth = this->m_camera->getWidth ();
     const uint32_t sceneHeight = this->m_camera->getHeight ();
@@ -102,12 +104,14 @@ CScene::CScene (
 
     // create all objects based off their dependencies
     for (const auto& object : scene->objects) {
-	this->createObject (*object);
+	std::set<int> visiting;
+	this->createObject (*object, visiting);
     }
 
     // copy over objects by render order
     for (const auto& object : scene->objects) {
-	this->addObjectToRenderOrder (*object);
+	std::set<int> visiting;
+	this->addObjectToRenderOrder (*object, visiting);
     }
 
     // In 3D perspective scenes, sort objects back-to-front along the camera view axis
@@ -198,9 +202,12 @@ CScene::CScene (
     // create image for bloom passes
     if (scene->camera.bloom.enabled->value->getBool ()) {
 	this->m_bloomObjectData = ObjectParser::parse (bloom, scene->project);
-	this->m_bloomObject = this->createObject (*this->m_bloomObjectData);
+	std::set<int> bloomVisiting;
+	this->m_bloomObject = this->createObject (*this->m_bloomObjectData, bloomVisiting);
 
-	this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
+	if (this->m_bloomObject != nullptr) {
+	    this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
+	}
     }
 }
 
@@ -219,13 +226,19 @@ CScene::~CScene () {
     this->m_objects.clear ();
 }
 
-Render::CObject* CScene::createObject (const Object& object) {
+Render::CObject* CScene::createObject (const Object& object, std::set<int>& visiting) {
     Render::CObject* renderObject = nullptr;
 
     // ensure the item is not loaded already
     if (const auto current = this->m_objects.find (object.id); current != this->m_objects.end ()) {
 	return current->second;
     }
+
+    if (!visiting.insert (object.id).second) {
+	sLog.error ("Detected cyclic object dependency or parent chain involving object ", object.id);
+	return nullptr;
+    }
+    Data::Utils::ScopeGuard guard ([&visiting, id = object.id] { visiting.erase (id); });
 
     // check dependencies too!
     for (const auto& cur : object.dependencies) {
@@ -238,7 +251,7 @@ Render::CObject* CScene::createObject (const Object& object) {
 	    = std::ranges::find_if (this->getScene ().objects, [&cur] (const auto& o) { return o->id == cur; });
 
 	if (dep != this->getScene ().objects.end ()) {
-	    this->createObject (**dep);
+	    this->createObject (**dep, visiting);
 	}
     }
 
@@ -254,7 +267,7 @@ Render::CObject* CScene::createObject (const Object& object) {
 	    sLog.exception ("Cannot find parent ", parentId, " for object ", object.id);
 	}
 
-	this->createObject (**dep);
+	this->createObject (**dep, visiting);
     }
 
     renderObject = this->dispatchObjectType (object);
@@ -298,6 +311,9 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
 	renderObject->setup ();
     } catch (const std::exception& e) {
 	sLog.error ("Failed to setup object ", object.id, ": ", e.what ());
+	if (renderObject->is<Scripting::ScriptableObject> () && this->m_scriptEngine != nullptr) {
+	    this->m_scriptEngine->unregisterLayer (renderObject->as<Scripting::ScriptableObject> ());
+	}
 	delete renderObject;
 	renderObject = nullptr;
     }
@@ -305,13 +321,19 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
     return renderObject;
 }
 
-void CScene::addObjectToRenderOrder (const Object& object) {
+void CScene::addObjectToRenderOrder (const Object& object, std::set<int>& visiting) {
     const auto obj = this->m_objects.find (object.id);
 
     // ignores not created objects like particle systems
     if (obj == this->m_objects.end ()) {
 	return;
     }
+
+    if (!visiting.insert (object.id).second) {
+	sLog.error ("Detected cyclic render dependency involving object ", object.id);
+	return;
+    }
+    Data::Utils::ScopeGuard guard ([&visiting, id = object.id] { visiting.erase (id); });
 
     // take into account any dependency first
     for (const auto& dep : object.dependencies) {
@@ -324,7 +346,7 @@ void CScene::addObjectToRenderOrder (const Object& object) {
 	auto depIt = std::ranges::find_if (this->getScene ().objects, [&dep] (const auto& o) { return o->id == dep; });
 
 	if (depIt != this->getScene ().objects.end ()) {
-	    this->addObjectToRenderOrder (**depIt);
+	    this->addObjectToRenderOrder (**depIt, visiting);
 	} else {
 	    sLog.error ("Cannot find dependency ", dep, " for object ", object.id);
 	}
@@ -337,6 +359,18 @@ void CScene::addObjectToRenderOrder (const Object& object) {
 
     if (renderIt == this->m_objectsByRenderOrder.end ()) {
 	this->m_objectsByRenderOrder.emplace_back (obj->second);
+    }
+}
+
+void CScene::setPause (const bool newState) {
+    for (const auto* cur : this->m_objectsByRenderOrder) {
+	if (!cur->is<Objects::CImage> ()) {
+	    continue;
+	}
+	const auto texture = cur->as<Objects::CImage> ()->getTexture ();
+	if (texture != nullptr) {
+	    texture->setPause (newState);
+	}
     }
 }
 
@@ -413,6 +447,10 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 }
 
 void CScene::updateMouse (const glm::ivec4& viewport) {
+    if (viewport.z <= 0 || viewport.w <= 0) {
+	return;
+    }
+
     // update virtual mouse position first
     const glm::dvec2 position = this->getContext ().getInputContext ().getMouseInput ().position ();
 
@@ -420,25 +458,30 @@ void CScene::updateMouse (const glm::ivec4& viewport) {
     this->m_mousePositionLast = this->m_mousePosition;
 
     // calculate the current position of the mouse in viewport space [0, 1]
-    double mouseX = glm::clamp ((position.x - viewport.x) / viewport.z, 0.0, 1.0);
+    const double mouseX = glm::clamp ((position.x - viewport.x) / static_cast<double> (viewport.z), 0.0, 1.0);
     // Normalize Y coordinate (OpenGL convention: 0=bottom, 1=top)
-    // Particle code expects this convention: 0=bottom results in negative Y (down), 1=top results in positive Y (up)
-    double normalizedMouseY = glm::clamp ((position.y - viewport.y) / viewport.w, 0.0, 1.0);
+    // Both Wayland and GLFW drivers report position.y with 0=bottom, viewport.w=top.
+    const double normalizedMouseY
+	= glm::clamp ((position.y - viewport.y) / static_cast<double> (viewport.w), 0.0, 1.0);
 
-    // Account for UV cropping when using fill/fit scaling modes
-    // The scene may be rendered larger than viewport and cropped via UVs
+    // Account for UV cropping when using fill/fit scaling modes.
+    // WallpaperState swaps vstart/vend depending on vflip (Wayland/X11 desktop vs X11 root),
+    // so normalize to [vMin, vMax] to guarantee identical cursor Y polarity across all backends.
     const auto uvs = this->getState ().getTextureUVs ();
+    const double uMin = std::min (uvs.ustart, uvs.uend);
+    const double uMax = std::max (uvs.ustart, uvs.uend);
+    const double vMin = std::min (uvs.vstart, uvs.vend);
+    const double vMax = std::max (uvs.vstart, uvs.vend);
 
-    // Map mouse position from viewport space to scene UV space
-    // UVs define what portion of the scene texture is visible
-    this->m_mousePositionNormalized.x = uvs.ustart + mouseX * (uvs.uend - uvs.ustart);
-    this->m_mousePositionNormalized.y = uvs.vstart + normalizedMouseY * (uvs.vend - uvs.vstart);
+    // Map mouse position from viewport space to scene UV space (0=bottom, 1=top for particles & hitTest)
+    this->m_mousePositionNormalized.x = static_cast<float> (uMin + mouseX * (uMax - uMin));
+    this->m_mousePositionNormalized.y = static_cast<float> (vMin + normalizedMouseY * (vMax - vMin));
 
-    // Invert previous normalization of Y to match what the shader expects
-    double mouseY = 1.0 - normalizedMouseY;
+    // Invert Y to match what shaders (g_PointerPosition) and parallax expect (0=top, 1=bottom)
+    const double mouseY = 1.0 - normalizedMouseY;
 
     this->m_mousePosition.x = this->m_mousePositionNormalized.x;
-    this->m_mousePosition.y = uvs.vstart + mouseY * (uvs.vend - uvs.vstart);
+    this->m_mousePosition.y = static_cast<float> (vMin + mouseY * (vMax - vMin));
 }
 
 void CScene::tickTimelineAnimations (float dt) {

@@ -9,12 +9,16 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
-from gi.repository import Adw, Gdk, Gio, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from config import get_autostart_snippet
 from models import GlobalSettings
 from monitors import is_wayland_session
 from scanner import count_wallpapers_in_dir
+
+
+def _esc(text: str) -> str:
+    return GLib.markup_escape_text(str(text), -1)
 
 
 class SettingsDialog(Adw.PreferencesDialog):
@@ -63,7 +67,7 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         self._assets_row = Adw.ActionRow(
             title="Wallpaper Engine Assets 資料夾",
-            subtitle=settings.assets_dir or "未設定",
+            subtitle=_esc(settings.assets_dir or "未設定"),
         )
         assets_btn = Gtk.Button(label="選擇…")
         assets_btn.set_valign(Gtk.Align.CENTER)
@@ -73,7 +77,7 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         self._bin_row = Adw.ActionRow(
             title="linux-wallpaperengine 執行檔",
-            subtitle=settings.binary_path or "未設定",
+            subtitle=_esc(settings.binary_path or "未設定"),
         )
         bin_btn = Gtk.Button(label="選擇…")
         bin_btn.set_valign(Gtk.Align.CENTER)
@@ -95,7 +99,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         )
 
         hwdec_values = ["auto", "nvdec-copy", "no"]
-        hwdec_labels = ["auto（自動偵測）", "nvdec-copy（NVIDIA 硬體解碼）", "no（軟體解碼）"]
+        hwdec_labels = ["auto（自動偵測，支援零拷貝硬解）", "nvdec-copy（NVIDIA 硬體解碼）", "no（軟體解碼）"]
         hwdec_row = Adw.ComboRow(
             title="影片硬體解碼 (--hwdec)",
             subtitle="控制 Video 桌布的 libmpv 硬體解碼模式",
@@ -234,8 +238,8 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         comp_label, autostart_cmd = get_autostart_snippet()
         autostart_row = Adw.ActionRow(
-            title=f"開機自動還原指令（{comp_label}）",
-            subtitle=autostart_cmd,
+            title=_esc(f"開機自動還原指令（{comp_label}）"),
+            subtitle=_esc(autostart_cmd),
         )
         copy_restore_btn = Gtk.Button(label="複製")
         copy_restore_btn.set_valign(Gtk.Align.CENTER)
@@ -283,7 +287,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             count = count_wallpapers_in_dir(path_str) if exists else 0
             sub = f"偵測到 {count} 張桌布" if exists else "資料夾不存在"
 
-            row = Adw.ActionRow(title=path_str, subtitle=sub)
+            row = Adw.ActionRow(title=_esc(path_str), subtitle=_esc(sub))
             rm_btn = Gtk.Button(icon_name="user-trash-symbolic")
             rm_btn.add_css_class("flat")
             rm_btn.set_valign(Gtk.Align.CENTER)
@@ -335,7 +339,7 @@ class SettingsDialog(Adw.PreferencesDialog):
                 folder = dlg.select_folder_finish(res)
                 if folder and folder.get_path():
                     self._settings.assets_dir = folder.get_path()
-                    self._assets_row.set_subtitle(self._settings.assets_dir)
+                    self._assets_row.set_subtitle(_esc(self._settings.assets_dir))
                     self._on_changed(False)
             except Exception:
                 pass
@@ -350,7 +354,7 @@ class SettingsDialog(Adw.PreferencesDialog):
                 f = dlg.open_finish(res)
                 if f and f.get_path():
                     self._settings.binary_path = f.get_path()
-                    self._bin_row.set_subtitle(self._settings.binary_path)
+                    self._bin_row.set_subtitle(_esc(self._settings.binary_path))
                     self._on_changed(False)
             except Exception:
                 pass

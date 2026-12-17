@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ApplicationContext.h"
+#include <atomic>
 
 namespace WallpaperEngine::Application {
 /**
@@ -9,16 +9,16 @@ namespace WallpaperEngine::Application {
 class ApplicationState {
 public:
     struct {
-	bool keepRunning;
-    } general {};
+	std::atomic<bool> keepRunning { true };
+    } general;
 
     struct {
-	bool enabled;
-	int volume;
-    } audio {};
+	bool enabled = false;
+	int volume = 0;
+    } audio;
 
     struct {
-	bool enabled;
-    } mouse {};
+	bool enabled = false;
+    } mouse;
 };
 } // namespace WallpaperEngine::Application

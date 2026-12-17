@@ -2,6 +2,7 @@
 
 #include "Builders/ColorBuilder.h"
 
+#include <algorithm>
 #include <glm/detail/qualifier.hpp>
 #include <glm/detail/type_vec1.hpp>
 #include <nlohmann/json.hpp>
@@ -54,11 +55,22 @@ public:
 	    return glm::vec<length, type, qualifier> (base.get<type> ());
 	}
 
+	if (base.is_array ()) {
+	    glm::vec<length, type, qualifier> vec (static_cast<type> (0));
+	    const std::size_t count = std::min<std::size_t> (base.size (), static_cast<std::size_t> (length));
+	    for (std::size_t i = 0; i < count; ++i) {
+		if (base[i].is_number ()) {
+		    vec[static_cast<glm::length_t> (i)] = base[i].get<type> ();
+		}
+	    }
+	    return vec;
+	}
+
 	return VectorBuilder::parse<length, type, qualifier> (base.get<std::string> ());
     }
     [[nodiscard]] Model::Color get () const { return ColorBuilder::parse (this->base ().get<std::string> ()); }
     [[nodiscard]] base_type require (const std::string& key, const std::string& message) const {
-	auto base = this->base ();
+	const auto& base = this->base ();
 	const auto it = base.find (key);
 
 	if (it == base.end ()) {
@@ -68,7 +80,7 @@ public:
 	return *it;
     }
     template <typename T> [[nodiscard]] T require (const std::string& key, const std::string& message) const {
-	auto base = this->base ();
+	const auto& base = this->base ();
 	const auto it = base.find (key);
 
 	if (it == base.end ()) {
@@ -77,8 +89,8 @@ public:
 
 	return (*it);
     }
-    [[nodiscard]] std::optional<base_type> optional (const std::string& key) const noexcept {
-	auto base = this->base ();
+    [[nodiscard]] std::optional<base_type> optional (const std::string& key) const {
+	const auto& base = this->base ();
 	const auto it = base.find (key);
 	auto result = std::optional<base_type> {};
 
@@ -88,8 +100,8 @@ public:
 
 	return result;
     }
-    template <typename T> [[nodiscard]] std::optional<T> optional (const std::string& key) const noexcept {
-	auto base = this->base ();
+    template <typename T> [[nodiscard]] std::optional<T> optional (const std::string& key) const {
+	const auto& base = this->base ();
 	const auto it = base.find (key);
 
 	if (it == base.end () || it->is_null ()) {
@@ -98,8 +110,8 @@ public:
 
 	return *it;
     }
-    template <typename T> [[nodiscard]] T optional (const std::string& key, T defaultValue) const noexcept {
-	auto base = this->base ();
+    template <typename T> [[nodiscard]] T optional (const std::string& key, T defaultValue) const {
+	const auto& base = this->base ();
 	const auto it = base.find (key);
 
 	if (it == base.end () || it->is_null ()) {

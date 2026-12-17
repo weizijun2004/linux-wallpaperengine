@@ -6,7 +6,7 @@ AudioPlayingDetector::AudioPlayingDetector (
     const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
 ) : m_applicationContext (appContext), m_fullscreenDetector (fullscreenDetector) { }
 
-bool AudioPlayingDetector::anythingPlaying () const { return this->m_isPlaying; }
+bool AudioPlayingDetector::anythingPlaying () const { return this->m_isPlaying.load (std::memory_order_relaxed); }
 
 Application::ApplicationContext& AudioPlayingDetector::getApplicationContext () const {
     return this->m_applicationContext;
@@ -16,7 +16,9 @@ const Render::Drivers::Detectors::FullScreenDetector& AudioPlayingDetector::getF
     return this->m_fullscreenDetector;
 }
 
-void AudioPlayingDetector::setIsPlaying (const bool newState) { this->m_isPlaying = newState; }
+void AudioPlayingDetector::setIsPlaying (const bool newState) {
+    this->m_isPlaying.store (newState, std::memory_order_relaxed);
+}
 
 void AudioPlayingDetector::update () { }
 

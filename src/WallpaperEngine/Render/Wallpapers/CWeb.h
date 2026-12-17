@@ -36,6 +36,7 @@ public:
 
     void setSize (int width, int height);
     void onPageLoaded ();
+    void setPause (bool newState) override;
 
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
@@ -61,7 +62,9 @@ private:
     WallpaperEngine::Input::MouseClickStatus m_leftClick = Input::Released;
     WallpaperEngine::Input::MouseClickStatus m_rightClick = Input::Released;
 
-    glm::vec2 m_mousePosition = {};
-    glm::vec2 m_mousePositionLast = {};
+    bool m_hasMouseState = false;
+    int m_lastMouseX = 0;
+    int m_lastMouseY = 0;
+    uint32_t m_lastMouseModifiers = 0;
 };
 }

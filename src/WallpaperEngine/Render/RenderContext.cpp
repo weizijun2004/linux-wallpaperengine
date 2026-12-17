@@ -41,7 +41,10 @@ void RenderContext::render (Drivers::Output::OutputViewport* viewport) {
 
 void RenderContext::setWallpaper (const std::string& display, std::shared_ptr<CWallpaper> wallpaper) {
     wallpaper->setDestinationFramebuffer (this->m_app.getDestinationFramebuffer ());
-    this->m_wallpapers.insert_or_assign (display, wallpaper);
+    this->m_wallpapers.insert_or_assign (display, std::move (wallpaper));
+    if (this->m_textureCache != nullptr) {
+	this->m_textureCache->pruneUnused ();
+    }
 }
 
 void RenderContext::setPause (const bool newState) const {

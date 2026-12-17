@@ -685,6 +685,7 @@ void ApplicationContext::loadSettingsFromArgv () {
 	    throw std::runtime_error ("At least one background ID must be specified");
 	}
 
+	this->settings.render.maximumFPS = std::max (1, this->settings.render.maximumFPS);
 	this->settings.audio.volume = std::max (0, std::min (this->settings.audio.volume, 128));
 	this->settings.screenshot.delay
 	    = std::max<uint32_t> (0, std::min<uint32_t> (this->settings.screenshot.delay, 600));

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
@@ -15,6 +16,7 @@ from widgets import load_cover_pixbuf, pixbuf_to_texture
 
 _THUMB_W = 240
 _THUMB_H = 135
+_MAX_TEXTURE_CACHE = 256
 
 
 class WallpaperCard(Gtk.Box):
@@ -126,11 +128,13 @@ class WallpaperGrid(Gtk.Box):
         self._all_items: list[WallpaperItem] = []
         self._cards: dict[str, WallpaperCard] = {}  # item.path -> card
         self._children: dict[str, Gtk.FlowBoxChild] = {}
-        self._texture_cache: dict[str, Gdk.Texture] = {}
+        self._search_haystacks: dict[str, str] = {}
+        self._texture_cache: OrderedDict[str, Gdk.Texture] = OrderedDict()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wp-thumb")
         self._search_text = ""
         self._type_filter = "all"
         self._load_gen = 0
+        self._closed = False
 
         self._stack = Gtk.Stack()
         self._stack.set_vexpand(True)
@@ -155,6 +159,7 @@ class WallpaperGrid(Gtk.Box):
         self._flow.set_margin_end(14)
         self._flow.set_max_children_per_line(6)
         self._flow.set_min_children_per_line(2)
+        self._flow.set_filter_func(self._flow_filter_func)
         self._flow.connect("selected-children-changed", self._handle_selected)
         self._flow.connect("child-activated", self._handle_activated)
         scrolled.set_child(self._flow)
@@ -176,14 +181,25 @@ class WallpaperGrid(Gtk.Box):
 
     def set_wallpapers(self, items: list[WallpaperItem]) -> None:
         self._all_items = list(items)
-        self._rebuild()
+        self._search_haystacks = {
+            item.path: (
+                f"{item.title} {item.folder_name} {' '.join(item.tags)} {item.search_resolution_tokens}"
+            ).lower()
+            for item in self._all_items
+        }
+        # Prune cached textures belonging to removed wallpaper paths
+        active_previews = {it.preview_path for it in self._all_items if it.preview_path}
+        for old_path in list(self._texture_cache):
+            if old_path not in active_previews:
+                self._texture_cache.pop(old_path, None)
+        self._rebuild_cards()
 
     def set_filter(self, search_text: str | None = None, type_filter: str | None = None) -> None:
         if search_text is not None:
             self._search_text = search_text.strip().lower()
         if type_filter is not None:
             self._type_filter = type_filter
-        self._rebuild()
+        self._apply_filter()
 
     def select_path(self, wp_path: str) -> None:
         child = self._children.get(wp_path)
@@ -198,15 +214,29 @@ class WallpaperGrid(Gtk.Box):
         if self._type_filter != "all" and item.wp_type != self._type_filter:
             return False
         if self._search_text:
-            hay = (
-                f"{item.title} {item.folder_name} {' '.join(item.tags)} "
-                f"{item.search_resolution_tokens}"
-            ).lower()
+            hay = self._search_haystacks.get(item.path, "")
             if self._search_text not in hay:
                 return False
         return True
 
-    def _rebuild(self) -> None:
+    def _flow_filter_func(self, child: Gtk.FlowBoxChild) -> bool:
+        card = child.get_child()
+        if isinstance(card, WallpaperCard):
+            return self._matches(card.item)
+        return True
+
+    def _apply_filter(self) -> None:
+        self._flow.invalidate_filter()
+        has_any = any(self._matches(it) for it in self._all_items)
+        self._stack.set_visible_child_name("grid" if has_any else "empty")
+
+    def _put_cached_texture(self, preview_path: str, tex: Gdk.Texture) -> None:
+        self._texture_cache[preview_path] = tex
+        self._texture_cache.move_to_end(preview_path)
+        while len(self._texture_cache) > _MAX_TEXTURE_CACHE:
+            self._texture_cache.popitem(last=False)
+
+    def _rebuild_cards(self) -> None:
         self._load_gen += 1
         gen = self._load_gen
 
@@ -215,13 +245,7 @@ class WallpaperGrid(Gtk.Box):
         self._cards.clear()
         self._children.clear()
 
-        filtered = [it for it in self._all_items if self._matches(it)]
-        if not filtered:
-            self._stack.set_visible_child_name("empty")
-            return
-
-        self._stack.set_visible_child_name("grid")
-        for item in filtered:
+        for item in self._all_items:
             card = WallpaperCard(item)
             child = Gtk.FlowBoxChild()
             child.set_child(card)
@@ -233,20 +257,25 @@ class WallpaperGrid(Gtk.Box):
             if item.preview_path:
                 cached = self._texture_cache.get(item.preview_path)
                 if cached is not None:
+                    self._texture_cache.move_to_end(item.preview_path)
                     card.set_texture(cached)
                 else:
                     self._executor.submit(self._load_thumb_worker, item.path, item.preview_path, gen)
 
+        self._apply_filter()
+
     def _load_thumb_worker(self, item_path: str, preview_path: str, gen: int) -> None:
-        if gen != self._load_gen:
+        if self._closed or gen != self._load_gen:
             return
         pb = load_cover_pixbuf(preview_path, _THUMB_W, _THUMB_H)
-        if pb is None:
+        if pb is None or self._closed or gen != self._load_gen:
             return
 
         def _apply() -> bool:
+            if self._closed:
+                return False
             tex = pixbuf_to_texture(pb)
-            self._texture_cache[preview_path] = tex
+            self._put_cached_texture(preview_path, tex)
             if gen == self._load_gen:
                 card = self._cards.get(item_path)
                 if card is not None:
@@ -269,5 +298,6 @@ class WallpaperGrid(Gtk.Box):
             self._on_activate(card.item)
 
     def shutdown(self) -> None:
+        self._closed = True
         self._load_gen += 1
         self._executor.shutdown(wait=False, cancel_futures=True)

@@ -50,6 +50,10 @@ static void geometry (
 }
 
 static void mode (void* data, wl_output* output, uint32_t flags, int32_t width, int32_t height, int32_t refresh) {
+    if ((flags & WL_OUTPUT_MODE_CURRENT) == 0) {
+	return;
+    }
+
     const auto viewport = static_cast<WaylandOutputViewport*> (data);
 
     // Physical mode dimensions are unrotated; once a layer surface exists, zwlr_layer_surface_v1.configure
@@ -100,10 +104,12 @@ static void surfaceFrameCallback (void* data, struct wl_callback* cb, uint32_t t
 
     wl_callback_destroy (cb);
 
-    viewport->frameCallback = nullptr;
-    viewport->rendering = true;
-    viewport->getDriver ()->getApp ().update (viewport);
-    viewport->rendering = false;
+    if (viewport->frameCallback == cb) {
+	viewport->frameCallback = nullptr;
+    }
+
+    // Only record compositor readiness; WallpaperApplication's main loop drives rendering.
+    viewport->frameReady = true;
 }
 
 constexpr struct wl_callback_listener frameListener = { .done = surfaceFrameCallback };
@@ -231,8 +237,6 @@ void WaylandOutputViewport::setupLS () {
     eglSurface = m_driver->getEGLContext ()->eglCreatePlatformWindowSurfaceEXT (
 	m_driver->getEGLContext ()->display, m_driver->getEGLContext ()->config, eglWindow, nullptr
     );
-    wl_surface_commit (surface);
-    wl_display_roundtrip (m_driver->getWaylandContext ()->display);
     wl_display_flush (m_driver->getWaylandContext ()->display);
 
     int cursorSize = 24;
@@ -280,6 +284,10 @@ void WaylandOutputViewport::setupLS () {
     // vblanks and a 60Hz output only ever gets 30fps.
     eglSwapInterval (m_driver->getEGLContext ()->display, 0);
 
+    // Mark surface ready so the main loop presents the first frame on the next tick.
+    this->frameReady = true;
+    this->lastPresentedFrame = 0;
+
     this->m_driver->getOutput ().reset ();
 }
 
@@ -299,20 +307,39 @@ void WaylandOutputViewport::swapOutput () {
     this->callbackInitialized = true;
 
     this->makeCurrent ();
-    frameCallback = wl_surface_frame (surface);
-    wl_callback_add_listener (frameCallback, &frameListener, this);
+
+    if (this->frameCallback != nullptr) {
+	wl_callback_destroy (this->frameCallback);
+	this->frameCallback = nullptr;
+    }
+
+    // Configure buffer scale and request the frame callback BEFORE eglSwapBuffers(),
+    // since Wayland EGL performs the atomic attach + damage + commit inside eglSwapBuffers().
+    if (wl_surface_get_version (this->surface) >= static_cast<uint32_t> (WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION)) {
+	wl_surface_set_buffer_scale (this->surface, std::max (1, this->scale));
+    }
+
+    this->frameCallback = wl_surface_frame (this->surface);
+    wl_callback_add_listener (this->frameCallback, &frameListener, this);
+    this->frameReady = false;
+    this->lastPresentedFrame = this->m_driver->getFrameCounter ();
+
     eglSwapBuffers (m_driver->getEGLContext ()->display, this->eglSurface);
-    wl_surface_set_buffer_scale (surface, scale);
-    wl_surface_damage_buffer (surface, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_commit (surface);
 }
 
 void WaylandOutputViewport::resize () {
-    if (!this->eglWindow || this->size.x <= 0 || this->size.y <= 0) {
+    if (this->size.x <= 0 || this->size.y <= 0) {
 	return;
     }
 
-    wl_egl_window_resize (this->eglWindow, this->size.x * this->scale, this->size.y * this->scale, 0, 0);
+    const int safeScale = std::max (1, this->scale);
+    const int pixelW = this->size.x * safeScale;
+    const int pixelH = this->size.y * safeScale;
+    this->viewport = { 0, 0, pixelW, pixelH };
+
+    if (this->eglWindow != nullptr) {
+	wl_egl_window_resize (this->eglWindow, pixelW, pixelH, 0, 0);
+    }
 
     this->getDriver ()->getOutput ().reset ();
 }

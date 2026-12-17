@@ -1,12 +1,32 @@
 #include "CFBO.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <algorithm>
+
 using namespace WallpaperEngine::Render;
+
+namespace {
+void applyAnisotropyIfSupported (float requested) {
+    if (GLEW_EXT_texture_filter_anisotropic || GLEW_VERSION_4_6) {
+	GLfloat maxAniso = 1.0f;
+	glGetFloatv (GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+	glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::clamp (requested, 1.0f, maxAniso));
+    }
+}
+} // namespace
 
 CFBO::CFBO (
     std::string name, const TextureFormat format, const uint32_t flags, const float scale, uint32_t realWidth,
-    uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight
+    uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight, bool withDepth
 ) : m_scale (scale), m_name (std::move (name)), m_format (format), m_flags (flags) {
+    realWidth = std::max<uint32_t> (1u, realWidth);
+    realHeight = std::max<uint32_t> (1u, realHeight);
+    textureWidth = std::max<uint32_t> (1u, textureWidth);
+    textureHeight = std::max<uint32_t> (1u, textureHeight);
+
+    GLint previousFbo = 0;
+    glGetIntegerv (GL_FRAMEBUFFER_BINDING, &previousFbo);
+
     // create an empty texture that'll be free'd so the FBO is transparent
     constexpr GLenum drawBuffers[1] = { GL_COLOR_ATTACHMENT0 };
     // create the main framebuffer
@@ -42,15 +62,44 @@ CFBO::CFBO (
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     }
 
-    glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, 8.0f);
+    applyAnisotropyIfSupported (8.0f);
 
-    // set the texture as the colour attachmend #0
+    // set the texture as the colour attachment #0
     glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, this->m_texture, 0);
+
+    // Optional depth texture attachment (enables 3D GL_DEPTH_TEST and _rt_FullDepthBuffer sampling)
+    if (withDepth) {
+	glGenTextures (1, &this->m_depthbuffer);
+	glBindTexture (GL_TEXTURE_2D, this->m_depthbuffer);
+	glTexImage2D (
+	    GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, textureWidth, textureHeight, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT,
+	    nullptr
+	);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glFramebufferTexture2D (GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, this->m_depthbuffer, 0);
+    }
+
     // finally set the list of draw buffers
     glDrawBuffers (1, drawBuffers);
 
-    // ensure first framebuffer is okay
+    // ensure framebuffer is complete; free resources before throwing on failure
     if (glCheckFramebufferStatus (GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+	glBindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (previousFbo));
+	if (this->m_depthbuffer != GL_NONE) {
+	    glDeleteTextures (1, &this->m_depthbuffer);
+	    this->m_depthbuffer = GL_NONE;
+	}
+	if (this->m_texture != GL_NONE) {
+	    glDeleteTextures (1, &this->m_texture);
+	    this->m_texture = GL_NONE;
+	}
+	if (this->m_framebuffer != GL_NONE) {
+	    glDeleteFramebuffers (1, &this->m_framebuffer);
+	    this->m_framebuffer = GL_NONE;
+	}
 	sLog.exception ("Framebuffers are not properly set");
     }
 
@@ -59,8 +108,11 @@ CFBO::CFBO (
     GLfloat previousClearColor[4] = {};
     glGetFloatv (GL_COLOR_CLEAR_VALUE, previousClearColor);
     glClearColor (0.0f, 0.0f, 0.0f, 0.0f);
-    glClear (GL_COLOR_BUFFER_BIT);
+    glClear (withDepth ? (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT) : GL_COLOR_BUFFER_BIT);
     glClearColor (previousClearColor[0], previousClearColor[1], previousClearColor[2], previousClearColor[3]);
+
+    // Restore previously bound framebuffer so creating an FBO never corrupts caller GL state.
+    glBindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (previousFbo));
 
     this->m_resolution = { textureWidth, textureHeight, realWidth, realHeight };
 
@@ -79,10 +131,44 @@ CFBO::CFBO (
     this->m_frames.push_back (frame);
 }
 
+CFBO::CFBO (DepthViewTag, std::string name, const CFBO& source) :
+    m_framebuffer (GL_NONE), m_depthbuffer (GL_NONE), m_texture (source.getDepthbuffer ()), m_ownsResources (false),
+    m_resolution (*source.getResolution ()), m_scale (source.getScale ()), m_name (std::move (name)),
+    m_format (source.getFormat ()), m_flags (source.getFlags ()), m_frames (source.getFrames ()) { }
+
+std::shared_ptr<CFBO> CFBO::createDepthView (std::string name, const CFBO& source) {
+    return std::shared_ptr<CFBO> (new CFBO (DepthViewTag {}, std::move (name), source));
+}
+
+void CFBO::updateResolution (uint32_t realWidth, uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight) {
+    realWidth = std::max<uint32_t> (1u, realWidth);
+    realHeight = std::max<uint32_t> (1u, realHeight);
+    textureWidth = std::max<uint32_t> (1u, textureWidth);
+    textureHeight = std::max<uint32_t> (1u, textureHeight);
+
+    this->m_resolution = { textureWidth, textureHeight, realWidth, realHeight };
+    if (!this->m_frames.empty ()) {
+	this->m_frames.front ()->width1 = static_cast<float> (textureWidth);
+	this->m_frames.front ()->height1 = static_cast<float> (textureHeight);
+	this->m_frames.front ()->width2 = static_cast<float> (realWidth);
+	this->m_frames.front ()->height2 = static_cast<float> (realHeight);
+    }
+}
+
 CFBO::~CFBO () {
-    // free opengl texture and framebuffer
-    glDeleteTextures (1, &this->m_texture);
-    glDeleteFramebuffers (1, &this->m_framebuffer);
+    if (!this->m_ownsResources) {
+	return;
+    }
+
+    if (this->m_depthbuffer != GL_NONE) {
+	glDeleteTextures (1, &this->m_depthbuffer);
+    }
+    if (this->m_texture != GL_NONE) {
+	glDeleteTextures (1, &this->m_texture);
+    }
+    if (this->m_framebuffer != GL_NONE) {
+	glDeleteFramebuffers (1, &this->m_framebuffer);
+    }
 }
 
 const std::string& CFBO::getName () const { return this->m_name; }

@@ -1,17 +1,57 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import shlex
 import shutil
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from models import AppConfig, GlobalSettings, MonitorAssignment, MonitorInfo
 
-CONFIG_DIR = Path.home() / ".config" / "linux-wallpaperengine-gui"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "linux-wallpaperengine-gui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PIDS_FILE = CONFIG_DIR / "pids.json"
+_CONFIG_LOCK_FILE = CONFIG_DIR / ".config.lock"
+_PIDS_LOCK_FILE = CONFIG_DIR / ".pids.lock"
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def pid_state_lock() -> Iterator[None]:
+    """Inter-process exclusive lock around read-modify-write sequences on pids.json."""
+    with _file_lock(_PIDS_LOCK_FILE):
+        yield
+
+
+def _atomic_write_json_unlocked(target: Path, payload: Any) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEV_BINARY = PROJECT_ROOT / "build" / "output" / "linux-wallpaperengine"
@@ -135,6 +175,19 @@ def _sync_monitor_metadata(assign: MonitorAssignment, mon: MonitorInfo, config_k
     return changed
 
 
+def _has_edid_conflict(mon: MonitorInfo, assign: MonitorAssignment) -> bool:
+    """Return True if live monitor and saved assignment carry conflicting hardware identities."""
+    mon_serial = _norm_id(mon.serial).lower()
+    assign_serial = _norm_id(assign.monitor_serial).lower()
+    if mon_serial and assign_serial and mon_serial != assign_serial:
+        return True
+    mon_model = _norm_id(mon.model).lower()
+    assign_model = _norm_id(assign.monitor_model).lower()
+    if mon_model and assign_model and mon_model != assign_model:
+        return True
+    return False
+
+
 def resolve_monitor_keys(
     cfg: AppConfig,
     monitors: list[MonitorInfo],
@@ -143,11 +196,12 @@ def resolve_monitor_keys(
 ) -> tuple[dict[str, str], bool]:
     """Map each currently connected monitor's live connector name to its config key in cfg.monitors.
 
-    Resolution order:
-    1. Exact connector name match (e.g. DP-2 -> DP-2)
-    2. Saved cross-session connector alias (e.g. HDMI-A-2 <-> HDMI-1)
-    3. EDID serial (+ model) match, then unique EDID model match
-    4. Unique connector-family match (e.g. sole unmatched HDMI-A-2 <-> sole unmatched HDMI-1)
+    Resolution order (hardware identity first so swapping cables never overwrites EDIDs):
+    1. EDID serial (+ model) match
+    2. Exact connector name match (only when EDID does not conflict)
+    3. Saved cross-session connector alias (e.g. HDMI-A-2 <-> HDMI-1, only when EDID does not conflict)
+    4. Unique EDID model match (when serial is absent/unmatched, guarded against serial conflict)
+    5. Unique connector-family fallback (only when neither side has a conflicting EDID)
 
     Returns (live_name_to_config_key, config_metadata_dirty).
     """
@@ -155,28 +209,8 @@ def resolve_monitor_keys(
     claimed: set[str] = set()
     dirty = False
 
-    # Pass 1: exact connector name
+    # Pass 1: EDID serial match (most reliable across cables/ports/sessions)
     for mon in monitors:
-        if mon.name in cfg.monitors and mon.name not in claimed:
-            mapping[mon.name] = mon.name
-            claimed.add(mon.name)
-
-    # Pass 2: previously recorded connector alias
-    for mon in monitors:
-        if mon.name in mapping:
-            continue
-        for key, assign in cfg.monitors.items():
-            if key in claimed:
-                continue
-            if mon.name in assign.monitor_aliases:
-                mapping[mon.name] = key
-                claimed.add(key)
-                break
-
-    # Pass 3a: EDID serial match (most reliable across cables/ports/sessions)
-    for mon in monitors:
-        if mon.name in mapping:
-            continue
         serial = _norm_id(mon.serial).lower()
         model = _norm_id(mon.model).lower()
         if not serial:
@@ -192,7 +226,28 @@ def resolve_monitor_keys(
             mapping[mon.name] = candidates[0]
             claimed.add(candidates[0])
 
-    # Pass 3b: unique EDID model match
+    # Pass 2: exact connector name (guarded against hardware identity conflict)
+    for mon in monitors:
+        if mon.name in mapping:
+            continue
+        assign = cfg.monitors.get(mon.name)
+        if assign is not None and mon.name not in claimed and not _has_edid_conflict(mon, assign):
+            mapping[mon.name] = mon.name
+            claimed.add(mon.name)
+
+    # Pass 3: previously recorded cross-session connector alias (guarded against EDID conflict)
+    for mon in monitors:
+        if mon.name in mapping:
+            continue
+        for key, assign in cfg.monitors.items():
+            if key in claimed:
+                continue
+            if mon.name in assign.monitor_aliases and not _has_edid_conflict(mon, assign):
+                mapping[mon.name] = key
+                claimed.add(key)
+                break
+
+    # Pass 4: unique EDID model match
     unresolved = [m for m in monitors if m.name not in mapping]
     model_counts: dict[str, int] = {}
     for mon in unresolved:
@@ -207,13 +262,15 @@ def resolve_monitor_keys(
         candidates = [
             key
             for key, assign in cfg.monitors.items()
-            if key not in claimed and _norm_id(assign.monitor_model).lower() == ml
+            if key not in claimed
+            and _norm_id(assign.monitor_model).lower() == ml
+            and not _has_edid_conflict(mon, assign)
         ]
         if len(candidates) == 1:
             mapping[mon.name] = candidates[0]
             claimed.add(candidates[0])
 
-    # Pass 4: unique connector-family fallback (e.g. first-time X11 HDMI-1 -> Wayland HDMI-A-2)
+    # Pass 5: unique connector-family fallback (only when EDID does not conflict)
     unresolved = [m for m in monitors if m.name not in mapping]
     fam_mon_counts: dict[str, int] = {}
     for mon in unresolved:
@@ -226,8 +283,10 @@ def resolve_monitor_keys(
             continue
         candidates = [
             key
-            for key in cfg.monitors
-            if key not in claimed and _connector_family(key) == fam
+            for key, assign in cfg.monitors.items()
+            if key not in claimed
+            and _connector_family(key) == fam
+            and not _has_edid_conflict(mon, assign)
         ]
         if len(candidates) == 1:
             mapping[mon.name] = candidates[0]
@@ -389,23 +448,29 @@ def save_config(cfg: AppConfig) -> None:
             for mname, assign in cfg.monitors.items()
         },
     }
-    tmp = CONFIG_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, CONFIG_FILE)
+    with _file_lock(_CONFIG_LOCK_FILE):
+        _atomic_write_json_unlocked(CONFIG_FILE, payload)
 
 
-def load_pid_state() -> dict[str, dict[str, Any]]:
-    if not PIDS_FILE.is_file():
-        return {}
-    try:
-        data = json.loads(PIDS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def load_pid_state(*, locked: bool = False) -> dict[str, dict[str, Any]]:
+    def _read() -> dict[str, dict[str, Any]]:
+        if not PIDS_FILE.is_file():
+            return {}
+        try:
+            data = json.loads(PIDS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    if locked:
+        return _read()
+    with _file_lock(_PIDS_LOCK_FILE):
+        return _read()
 
 
-def save_pid_state(state: dict[str, dict[str, Any]]) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = PIDS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, PIDS_FILE)
+def save_pid_state(state: dict[str, dict[str, Any]], *, locked: bool = False) -> None:
+    if locked:
+        _atomic_write_json_unlocked(PIDS_FILE, state)
+        return
+    with _file_lock(_PIDS_LOCK_FILE):
+        _atomic_write_json_unlocked(PIDS_FILE, state)

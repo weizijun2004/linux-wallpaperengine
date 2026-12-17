@@ -17,8 +17,12 @@ extern "C" {
 #undef static
 
 #include <algorithm>
-#include <string.h>
+#include <cerrno>
+#include <cstring>
+#include <poll.h>
+#include <ranges>
 #include <unistd.h>
+#include <vector>
 
 using namespace WallpaperEngine::Render::Drivers;
 
@@ -32,17 +36,32 @@ static void handlePointerEnter (
     if (!viewport || !viewport->cursorSurface || !viewport->pointer || viewport->pointer->image_count == 0) {
 	return;
     }
-    wl_surface_set_buffer_scale (viewport->cursorSurface, viewport->scale);
+    const int safeScale = std::max (1, viewport->scale);
+    if (wl_surface_get_version (viewport->cursorSurface)
+	>= static_cast<uint32_t> (WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION)) {
+	wl_surface_set_buffer_scale (viewport->cursorSurface, safeScale);
+    }
     wl_surface_attach (viewport->cursorSurface, wl_cursor_image_get_buffer (viewport->pointer->images[0]), 0, 0);
     wl_pointer_set_cursor (
-	wl_pointer, serial, viewport->cursorSurface, viewport->pointer->images[0]->hotspot_x,
-	viewport->pointer->images[0]->hotspot_y
+	wl_pointer, serial, viewport->cursorSurface,
+	static_cast<int32_t> (viewport->pointer->images[0]->hotspot_x) / safeScale,
+	static_cast<int32_t> (viewport->pointer->images[0]->hotspot_y) / safeScale
     );
     wl_surface_commit (viewport->cursorSurface);
 }
 
 static void
-handlePointerLeave (void* data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface) { }
+handlePointerLeave (void* data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface) {
+    const auto driver = static_cast<WaylandOpenGLDriver*> (data);
+    const auto viewport = driver->surfaceToViewport (surface);
+    if (viewport != nullptr) {
+	viewport->leftClick = WallpaperEngine::Input::MouseClickStatus::Released;
+	viewport->rightClick = WallpaperEngine::Input::MouseClickStatus::Released;
+	if (driver->viewportInFocus == viewport) {
+	    driver->viewportInFocus = nullptr;
+	}
+    }
+}
 
 static void handlePointerAxis (void* data, wl_pointer* wl_pointer, uint32_t time, uint32_t axis, wl_fixed_t value) { }
 
@@ -96,8 +115,17 @@ constexpr struct wl_pointer_listener pointerListener = { .enter = handlePointerE
 							 .axis = handlePointerAxis };
 
 static void handleCapabilities (void* data, wl_seat* wl_seat, uint32_t capabilities) {
-    if (capabilities & WL_SEAT_CAPABILITY_POINTER) {
-	wl_pointer_add_listener (wl_seat_get_pointer (wl_seat), &pointerListener, data);
+    const auto driver = static_cast<WaylandOpenGLDriver*> (data);
+    auto* ctx = driver->getWaylandContext ();
+    const bool hasPointer = (capabilities & WL_SEAT_CAPABILITY_POINTER) != 0;
+
+    if (hasPointer && ctx->pointer == nullptr) {
+	ctx->pointer = wl_seat_get_pointer (wl_seat);
+	wl_pointer_add_listener (ctx->pointer, &pointerListener, data);
+    } else if (!hasPointer && ctx->pointer != nullptr) {
+	wl_pointer_destroy (ctx->pointer);
+	ctx->pointer = nullptr;
+	driver->viewportInFocus = nullptr;
     }
 }
 
@@ -194,7 +222,7 @@ void WaylandOpenGLDriver::initEGL () {
 
     EGLint matchedConfigs = 0;
     const EGLint CONFIG_ATTRIBUTES[] = {
-	EGL_SURFACE_TYPE,    EGL_WINDOW_BIT, EGL_RED_SIZE, 1, EGL_GREEN_SIZE, 1, EGL_BLUE_SIZE, 1, EGL_SAMPLES, 4,
+	EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 1, EGL_GREEN_SIZE, 1, EGL_BLUE_SIZE, 1,
 	EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE,
     };
 
@@ -234,8 +262,8 @@ void WaylandOpenGLDriver::initEGL () {
 }
 
 void WaylandOpenGLDriver::finishEGL () const {
-    eglMakeCurrent (EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    if (m_eglContext.display) {
+    if (m_eglContext.display != EGL_NO_DISPLAY) {
+	eglMakeCurrent (m_eglContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglTerminate (m_eglContext.display);
     }
     eglReleaseThread ();
@@ -309,6 +337,9 @@ void WaylandOpenGLDriver::destroyViewport (Output::WaylandOutputViewport* viewpo
     }
 
     if (viewport->output != nullptr) {
+	if (this->m_outputRemovedCallback) {
+	    this->m_outputRemovedCallback (viewport->output);
+	}
 	wl_output_destroy (viewport->output);
 	viewport->output = nullptr;
     }
@@ -361,6 +392,7 @@ bool WaylandOpenGLDriver::shouldSetupOutput (const std::string& name) const {
 void WaylandOpenGLDriver::setupPendingOutputs () {
     // Restart scan after each setupLS() because setupLS() calls wl_display_roundtrip(),
     // which may dispatch handleGlobal/handleGlobalRemoved and mutate m_screens.
+    // Newly created layer surfaces set frameReady = true and are presented by the main loop.
     while (true) {
 	Output::WaylandOutputViewport* pending = nullptr;
 	for (auto* o : this->m_screens) {
@@ -377,28 +409,11 @@ void WaylandOpenGLDriver::setupPendingOutputs () {
 	sLog.out ("Wayland output '", pending->name, "' reconnected/hotplugged; creating layer surface...");
 	pending->setupLS ();
     }
-
-    // Kick off initial frame rendering for any newly created layer surface
-    while (true) {
-	Output::WaylandOutputViewport* toStart = nullptr;
-	for (const auto& viewport : this->getOutput ().getViewports () | std::views::values) {
-	    auto* wlViewport = dynamic_cast<Output::WaylandOutputViewport*> (viewport);
-	    if (wlViewport != nullptr && !wlViewport->callbackInitialized && wlViewport->layerSurface != nullptr) {
-		toStart = wlViewport;
-		break;
-	    }
-	}
-	if (toStart == nullptr) {
-	    break;
-	}
-
-	this->getApp ().update (toStart);
-    }
 }
 
 WaylandOpenGLDriver::WaylandOpenGLDriver (ApplicationContext& context, WallpaperApplication& app) :
-    VideoDriver (app, m_mouseInput), m_output (context, *this), m_requestedExit (false), m_frameCounter (0),
-    m_context (context), m_mouseInput (*this) {
+    VideoDriver (app, m_mouseInput), m_output (context, *this), m_requestedExit (false), m_context (context),
+    m_mouseInput (*this) {
     initWaylandRegistry ();
     initEGL ();
     setupOutputLayerSurfaces ();
@@ -415,7 +430,6 @@ void WaylandOpenGLDriver::initWaylandRegistry () {
     m_waylandContext.registry = wl_display_get_registry (m_waylandContext.display);
     wl_registry_add_listener (m_waylandContext.registry, &registryListener, this);
 
-    wl_display_dispatch (m_waylandContext.display);
     wl_display_roundtrip (m_waylandContext.display);
 
     if (!m_waylandContext.compositor || !m_waylandContext.shm || !m_waylandContext.layerShell
@@ -423,15 +437,17 @@ void WaylandOpenGLDriver::initWaylandRegistry () {
 	sLog.exception ("Failed to bind to required interfaces");
     }
 
-    // If xdg-output-manager is available, use it to get logical output positions
+    // If xdg-output-manager is available, use it to get logical output positions and fallback names
     if (m_waylandContext.xdgOutputManager) {
 	for (const auto& o : this->m_screens) {
 	    o->setupXdgOutput (m_waylandContext.xdgOutputManager);
 	}
-	wl_display_roundtrip (m_waylandContext.display);
     } else if (!m_context.settings.general.spanGroups.empty ()) {
 	sLog.error ("zxdg_output_manager_v1 is unavailable; screen-span positions will be incorrect.");
     }
+
+    // Always run a second roundtrip so wl_output.name / mode / scale / done (and xdg-output) events arrive
+    wl_display_roundtrip (m_waylandContext.display);
 
     this->m_registryInitialized = true;
 }
@@ -493,66 +509,237 @@ void WaylandOpenGLDriver::initGLEW () {
 }
 
 WaylandOpenGLDriver::~WaylandOpenGLDriver () {
+    if (this->m_readPrepared && this->m_waylandContext.display != nullptr) {
+	wl_display_cancel_read (this->m_waylandContext.display);
+	this->m_readPrepared = false;
+    }
+
     while (!this->m_screens.empty ()) {
 	this->destroyViewport (this->m_screens.back ());
     }
 
     // stop EGL
-    eglMakeCurrent (EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (m_eglContext.display != EGL_NO_DISPLAY) {
+	eglMakeCurrent (m_eglContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
-    if (m_eglContext.context != EGL_NO_CONTEXT) {
-	eglDestroyContext (m_eglContext.display, m_eglContext.context);
+	if (m_eglContext.context != EGL_NO_CONTEXT) {
+	    eglDestroyContext (m_eglContext.display, m_eglContext.context);
+	    m_eglContext.context = EGL_NO_CONTEXT;
+	}
+
+	eglTerminate (m_eglContext.display);
+	m_eglContext.display = EGL_NO_DISPLAY;
     }
-
-    eglTerminate (m_eglContext.display);
     eglReleaseThread ();
+
+    // Destroy bound Wayland globals before disconnecting
+    if (this->m_waylandContext.pointer != nullptr) {
+	wl_pointer_destroy (this->m_waylandContext.pointer);
+	this->m_waylandContext.pointer = nullptr;
+    }
+    if (this->m_waylandContext.seat != nullptr) {
+	wl_seat_destroy (this->m_waylandContext.seat);
+	this->m_waylandContext.seat = nullptr;
+    }
+    if (this->m_waylandContext.xdgOutputManager != nullptr) {
+	zxdg_output_manager_v1_destroy (this->m_waylandContext.xdgOutputManager);
+	this->m_waylandContext.xdgOutputManager = nullptr;
+    }
+    if (this->m_waylandContext.layerShell != nullptr) {
+	zwlr_layer_shell_v1_destroy (this->m_waylandContext.layerShell);
+	this->m_waylandContext.layerShell = nullptr;
+    }
+    if (this->m_waylandContext.shm != nullptr) {
+	wl_shm_destroy (this->m_waylandContext.shm);
+	this->m_waylandContext.shm = nullptr;
+    }
+    if (this->m_waylandContext.compositor != nullptr) {
+	wl_compositor_destroy (this->m_waylandContext.compositor);
+	this->m_waylandContext.compositor = nullptr;
+    }
+    if (this->m_waylandContext.registry != nullptr) {
+	wl_registry_destroy (this->m_waylandContext.registry);
+	this->m_waylandContext.registry = nullptr;
+    }
 
     // disconnect from wayland display
     if (this->m_waylandContext.display) {
 	wl_display_disconnect (this->m_waylandContext.display);
+	this->m_waylandContext.display = nullptr;
     }
 }
 
-void WaylandOpenGLDriver::dispatchEventQueue () {
-    // Initialize startup viewports or any hotplugged outputs that finished wl_output.done
+void WaylandOpenGLDriver::flushDisplay () {
+    wl_display* display = this->m_waylandContext.display;
+    if (display == nullptr || this->m_requestedExit) {
+	return;
+    }
+
+    while (wl_display_flush (display) == -1) {
+	if (errno == EAGAIN) {
+	    break;
+	}
+	if (errno == EINTR) {
+	    continue;
+	}
+	this->m_requestedExit = true;
+	break;
+    }
+}
+
+void WaylandOpenGLDriver::prepareEventWait (std::vector<Application::EventLoop::Watch>& watches) {
+    this->m_pollRevents = 0;
+    this->m_readPrepared = false;
+
+    wl_display* display = this->m_waylandContext.display;
+    if (this->m_requestedExit || display == nullptr) {
+	return;
+    }
+
+    // Standard Wayland non-blocking poll sequence:
+    // 1. Drain any events already buffered on the client side before acquiring the read lock.
+    while (wl_display_prepare_read (display) != 0) {
+	if (wl_display_dispatch_pending (display) == -1) {
+	    this->m_requestedExit = true;
+	    return;
+	}
+    }
+
+    // 2. Flush pending outgoing protocol requests before sleeping in poll().
+    short events = Application::EventLoop::READABLE;
+    while (wl_display_flush (display) == -1) {
+	if (errno == EAGAIN) {
+	    events |= Application::EventLoop::WRITABLE;
+	    break;
+	}
+	if (errno == EINTR) {
+	    continue;
+	}
+	wl_display_cancel_read (display);
+	this->m_requestedExit = true;
+	return;
+    }
+
+    this->m_readPrepared = true;
+    watches.push_back (Application::EventLoop::Watch {
+	.fd = wl_display_get_fd (display),
+	.events = events,
+	.onReady = [this] (short revents) { this->m_pollRevents = revents; },
+    });
+}
+
+void WaylandOpenGLDriver::processEvents () {
+    wl_display* display = this->m_waylandContext.display;
+    if (display == nullptr) {
+	this->m_readPrepared = false;
+	return;
+    }
+
+    if (this->m_readPrepared) {
+	this->m_readPrepared = false;
+	const short revents = this->m_pollRevents;
+	this->m_pollRevents = 0;
+
+	if ((revents & POLLIN) != 0) {
+	    if (wl_display_read_events (display) == -1) {
+		this->m_requestedExit = true;
+	    }
+	} else {
+	    wl_display_cancel_read (display);
+	    if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+		this->m_requestedExit = true;
+	    }
+	}
+
+	if (!this->m_requestedExit && (revents & POLLOUT) != 0) {
+	    this->flushDisplay ();
+	}
+    }
+
+    if (this->m_requestedExit) {
+	return;
+    }
+
+    if (wl_display_dispatch_pending (display) == -1) {
+	this->m_requestedExit = true;
+	return;
+    }
+
+    // Create layer surfaces for any hotplugged outputs that finished wl_output.done
     this->setupPendingOutputs ();
+    this->flushDisplay ();
+}
 
-    // TODO: FRAMETIME CONTROL SHOULD GO BACK TO THE CWALLPAPAERAPPLICATION ONCE ACTUAL PARTICLES ARE IMPLEMENTED
-    // TODO: AS THOSE, MORE THAN LIKELY, WILL REQUIRE OF A DIFFERENT PROCESSING RATE
+bool WaylandOpenGLDriver::hasReadyViewport () const {
+    for (const auto* screen : this->m_screens) {
+	if (screen != nullptr && screen->layerSurface != nullptr && screen->frameReady) {
+	    return true;
+	}
+    }
+    return false;
+}
 
-    // TODO: WRITE A NON-BLOCKING VERSION OF THIS ONCE PARTICLE SIMULATION STARTS WORKING
-    // TODO: OTHERWISE wl_display_dispatch WILL BLOCK IF NO SURFACES ARE BEING DRAWN
-    static float startTime, endTime, minimumTime = 1.0f / this->m_context.settings.render.maximumFPS;
-    // get the start time of the frame
-    startTime = this->getRenderTime ();
-
-    if (wl_display_dispatch (m_waylandContext.display) == -1) {
-	m_requestedExit = true;
+bool WaylandOpenGLDriver::hasCatchupViewport () const {
+    const uint32_t currentFrame = this->getFrameCounter ();
+    if (currentFrame == 0) {
+	return false;
     }
 
-    // Immediately create layer surfaces for any outputs that became ready during this dispatch
-    if (!m_requestedExit) {
-	this->setupPendingOutputs ();
+    for (const auto* screen : this->m_screens) {
+	if (screen != nullptr && screen->layerSurface != nullptr && screen->frameReady
+	    && screen->lastPresentedFrame < currentFrame) {
+	    return true;
+	}
+    }
+    return false;
+}
+
+void WaylandOpenGLDriver::renderViewports (bool catchupOnly) {
+    const uint32_t currentFrame = this->getFrameCounter ();
+    std::vector<Output::WaylandOutputViewport*> targets;
+    targets.reserve (this->m_screens.size ());
+
+    for (const auto& viewport : this->getOutput ().getViewports () | std::views::values) {
+	auto* wlViewport = dynamic_cast<Output::WaylandOutputViewport*> (viewport);
+	if (wlViewport == nullptr || wlViewport->layerSurface == nullptr || !wlViewport->frameReady) {
+	    continue;
+	}
+	if (catchupOnly && wlViewport->lastPresentedFrame >= currentFrame) {
+	    continue;
+	}
+	targets.push_back (wlViewport);
     }
 
-    m_frameCounter++;
+    for (auto* wlViewport : targets) {
+	if (std::find (this->m_screens.begin (), this->m_screens.end (), wlViewport) == this->m_screens.end ()) {
+	    continue;
+	}
+	if (wlViewport->layerSurface == nullptr || !wlViewport->frameReady) {
+	    continue;
+	}
 
-    endTime = this->getRenderTime ();
+	wlViewport->rendering = true;
+	this->getApp ().update (wlViewport);
+	wlViewport->rendering = false;
+    }
 
-    // ensure the frame time is correct to not overrun FPS
-    if ((endTime - startTime) < minimumTime) {
-	usleep ((minimumTime - (endTime - startTime)) * CLOCKS_PER_SEC);
+    if (!targets.empty ()) {
+	this->flushDisplay ();
     }
 }
+
+void WaylandOpenGLDriver::renderFrame () { this->renderViewports (false); }
+
+void WaylandOpenGLDriver::presentCatchupViewports () { this->renderViewports (true); }
 
 Output::Output& WaylandOpenGLDriver::getOutput () { return this->m_output; }
 
 float WaylandOpenGLDriver::getRenderTime () const {
     return static_cast<float> (std::chrono::duration_cast<std::chrono::microseconds> (
-				   std::chrono::high_resolution_clock::now () - renderStart
+				   std::chrono::steady_clock::now () - renderStart
 	   )
 				   .count ())
-	/ 1000000.0;
+	/ 1000000.0f;
 }
 
 bool WaylandOpenGLDriver::closeRequested () { return this->m_requestedExit; }
@@ -566,8 +753,6 @@ void WaylandOpenGLDriver::showWindow () { }
 void WaylandOpenGLDriver::hideWindow () { }
 
 glm::ivec2 WaylandOpenGLDriver::getFramebufferSize () const { return glm::ivec2 { 0, 0 }; }
-
-uint32_t WaylandOpenGLDriver::getFrameCounter () const { return m_frameCounter; }
 
 WaylandOpenGLDriver::SEGLContext* WaylandOpenGLDriver::getEGLContext () { return &this->m_eglContext; }
 
@@ -585,6 +770,24 @@ Output::WaylandOutputViewport* WaylandOpenGLDriver::surfaceToViewport (const wl_
     }
 
     return nullptr;
+}
+
+std::string WaylandOpenGLDriver::findOutputName (const wl_output* output) const {
+    if (output == nullptr) {
+	return {};
+    }
+
+    for (const auto* o : this->m_screens) {
+	if (o != nullptr && o->output == output) {
+	    return o->name;
+	}
+    }
+
+    return {};
+}
+
+void WaylandOpenGLDriver::setOutputRemovedCallback (OutputRemovedCallback callback) {
+    this->m_outputRemovedCallback = std::move (callback);
 }
 
 __attribute__ ((constructor)) void registerWaylandOpenGL () {

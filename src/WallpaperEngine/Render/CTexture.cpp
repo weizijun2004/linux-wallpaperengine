@@ -1,6 +1,7 @@
 #include "CTexture.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <algorithm>
 #include <lz4.h>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -22,10 +23,22 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 	    sLog.exception ("Cannot load video texture, no mipmaps found");
 	}
 
-	// generate the texture and set it up to be used by the player
+	// generate the texture and set it up to be used by the player (single level, no mipmaps)
 	this->m_textureID = new GLuint[1];
 	glGenTextures (1, this->m_textureID);
-	this->setupOpenGLParameters (0);
+	glBindTexture (GL_TEXTURE_2D, this->m_textureID[0]);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+	if (this->m_header->flags & TextureFlags_ClampUVs) {
+	    glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	    glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	} else {
+	    glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	    glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	}
+	const GLint filter = (this->m_header->flags & TextureFlags_NoInterpolation) ? GL_NEAREST : GL_LINEAR;
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 
 	const auto mipmap = *this->m_header->images.begin ()->second.begin ();
 
@@ -60,19 +73,28 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 	    const uint32_t bufferSize = mipmap->uncompressedSize;
 	    GLenum textureFormat = GL_RGBA;
 
+	    bool restoreUnpackAlignment = false;
+
 	    if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
-		int fileChannels;
+		int fileChannels = 0;
 
 		dataptr = handle = stbi_load_from_memory (
 		    reinterpret_cast<unsigned char*> (mipmap->uncompressedData.get ()), mipmap->uncompressedSize,
 		    &width, &height, &fileChannels, 4
 		);
+		if (handle == nullptr) {
+		    sLog.exception ("Failed to decode embedded image texture via stbi_load_from_memory");
+		}
 	    } else {
 		if (this->m_header->format == TextureFormat_R8) {
-		    // red textures are 1-byte-per-pixel, so it's alignment has to be set manually
+		    // 1-byte-per-pixel textures need unpack alignment = 1
 		    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+		    restoreUnpackAlignment = true;
 		    textureFormat = GL_RED;
 		} else if (this->m_header->format == TextureFormat_RG88) {
+		    // 2-byte-per-pixel textures can have odd widths / 1x1 mips, so default alignment 4 would over-read
+		    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+		    restoreUnpackAlignment = true;
 		    textureFormat = GL_RG;
 		}
 	    }
@@ -93,11 +115,21 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 		    );
 		    break;
 		default:
+		    if (restoreUnpackAlignment) {
+			glPixelStorei (GL_UNPACK_ALIGNMENT, 4);
+		    }
+		    if (handle != nullptr) {
+			stbi_image_free (handle);
+		    }
 		    sLog.exception ("Cannot load texture, unknown format", this->m_header->format);
 	    }
 
+	    if (restoreUnpackAlignment) {
+		glPixelStorei (GL_UNPACK_ALIGNMENT, 4);
+	    }
+
 	    // stbi_image buffer won't be used anymore, so free memory
-	    if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
+	    if (handle != nullptr) {
 		stbi_image_free (handle);
 	    }
 
@@ -190,10 +222,18 @@ void CTexture::setupOpenGLParameters (const uint32_t textureID) const {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     }
 
-    glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, 8.0f);
+    if (GLEW_EXT_texture_filter_anisotropic || GLEW_VERSION_4_6) {
+	GLfloat maxAniso = 1.0f;
+	glGetFloatv (GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+	glTexParameterf (GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::clamp (8.0f, 1.0f, maxAniso));
+    }
 }
 
 GLuint CTexture::getTextureID (const uint32_t imageIndex) const {
+    if (this->m_player != nullptr) {
+	return this->m_textureID[0];
+    }
+
     // ensure we do not go out of bounds
     if (imageIndex >= this->m_header->imageCount) {
 	return this->m_textureID[0];
@@ -261,6 +301,18 @@ void CTexture::decrementUsageCount () const {
 void CTexture::update () const {
     if (this->m_player) {
 	this->m_player->render ();
+    }
+}
+
+void CTexture::setPause (const bool paused) const {
+    if (!this->m_player) {
+	return;
+    }
+
+    if (paused) {
+	this->m_player->setPaused ();
+    } else {
+	this->m_player->clearPaused ();
     }
 }
 

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 # Ensure sibling modules under gui/ are importable regardless of cwd
 GUI_DIR = Path(__file__).resolve().parent
@@ -20,7 +23,7 @@ from gi.repository import Adw, Gdk, GLib, Gtk
 from config import get_autostart_snippet, load_config, resolve_monitor_keys, save_config
 from engine import EngineManager
 from models import AppConfig, MonitorAssignment, MonitorInfo, WallpaperItem
-from monitors import detect_monitors, detect_session_type
+from monitors import detect_monitors, detect_monitors_gdk, detect_session_type
 from scanner import scan_wallpapers
 from widgets.monitor_map import MonitorMap
 from widgets.preview_pane import PreviewPane
@@ -175,6 +178,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._selected_wp: WallpaperItem | None = None
         self._save_timer_id: int = 0
         self._poll_timer_id: int = 0
+        self._search_timer_id: int = 0
+        self._hotplug_timer_id: int = 0
+        self._scan_gen: int = 0
+        self._mon_gen: int = 0
+        self._busy_ops: int = 0
+        self._closed: bool = False
+        self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wp-io")
+        self._engine_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wp-engine")
+        self._gdk_monitors_model = None
+        self._gdk_monitors_handler_id: int = 0
 
         # Toast overlay wraps everything
         self._toast_overlay = Adw.ToastOverlay()
@@ -227,11 +240,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._stop_all_btn.connect("clicked", self._on_stop_all)
         header.pack_end(self._stop_all_btn)
 
-        apply_all_btn = Gtk.Button(label="套用全部")
-        apply_all_btn.add_css_class("suggested-action")
-        apply_all_btn.set_tooltip_text("套用所有已指派桌布的螢幕")
-        apply_all_btn.connect("clicked", self._on_apply_all)
-        header.pack_end(apply_all_btn)
+        self._apply_all_btn = Gtk.Button(label="套用全部")
+        self._apply_all_btn.add_css_class("suggested-action")
+        self._apply_all_btn.set_tooltip_text("套用所有已指派桌布的螢幕")
+        self._apply_all_btn.connect("clicked", self._on_apply_all)
+        header.pack_end(self._apply_all_btn)
 
         toolbar_view.add_top_bar(header)
 
@@ -257,16 +270,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._mon_summary_lbl.add_css_class("dim-label")
         mon_actions.append(self._mon_summary_lbl)
 
-        refresh_mon_btn = Gtk.Button(label="重新偵測螢幕")
-        refresh_mon_btn.add_css_class("flat")
-        refresh_mon_btn.connect("clicked", lambda *_: self._refresh_monitors(notify=True))
-        mon_actions.append(refresh_mon_btn)
+        self._refresh_mon_btn = Gtk.Button(label="重新偵測螢幕")
+        self._refresh_mon_btn.add_css_class("flat")
+        self._refresh_mon_btn.connect("clicked", lambda *_: self._refresh_monitors(notify=True))
+        mon_actions.append(self._refresh_mon_btn)
 
-        apply_same_btn = Gtk.Button(label="此桌布套用全螢幕")
-        apply_same_btn.add_css_class("flat")
-        apply_same_btn.set_tooltip_text("將目前選取的桌布同時指派並套用到所有螢幕")
-        apply_same_btn.connect("clicked", self._on_apply_selected_to_all)
-        mon_actions.append(apply_same_btn)
+        self._apply_same_btn = Gtk.Button(label="此桌布套用全螢幕")
+        self._apply_same_btn.add_css_class("flat")
+        self._apply_same_btn.set_tooltip_text("將目前選取的桌布同時指派並套用到所有螢幕")
+        self._apply_same_btn.connect("clicked", self._on_apply_selected_to_all)
+        mon_actions.append(self._apply_same_btn)
 
         mon_strip.append(mon_actions)
         root_box.append(mon_strip)
@@ -297,8 +310,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_content(self._toast_overlay)
 
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_window_active_changed)
 
-        # Initial load
+        # Listen for live monitor connect/disconnect/wake events from GDK4
+        display = Gdk.Display.get_default()
+        if display is not None:
+            self._gdk_monitors_model = display.get_monitors()
+            self._gdk_monitors_handler_id = self._gdk_monitors_model.connect(
+                "items-changed", self._on_gdk_monitors_changed
+            )
+
+        # Initial async load so the window appears immediately without blocking on subprocesses/ffprobe
         self._refresh_monitors(notify=False)
         self._reload_wallpapers()
 
@@ -344,18 +366,106 @@ class MainWindow(Adw.ApplicationWindow):
             )
         return self._cfg.monitors[cfg_key]
 
+    def _set_engine_busy(self, delta: int) -> None:
+        self._busy_ops = max(0, self._busy_ops + delta)
+        busy = self._busy_ops > 0
+        self._apply_all_btn.set_sensitive(not busy)
+        self._apply_same_btn.set_sensitive(not busy)
+        self._stop_all_btn.set_sensitive((not busy) and self._engine.any_running(refresh=False))
+        self._preview_pane.set_busy(busy)
+
+    def _run_engine_async(
+        self,
+        worker: Callable[[], tuple[bool, str] | None],
+        on_done: Callable[[tuple[bool, str] | None], None] | None = None,
+    ) -> None:
+        self._set_engine_busy(+1)
+
+        def _task() -> None:
+            result: tuple[bool, str] | None = None
+            try:
+                result = worker()
+            except Exception as exc:
+                result = (False, f"執行失敗：{exc}")
+
+            def _finish() -> bool:
+                if self._closed:
+                    return False
+                self._set_engine_busy(-1)
+                if on_done is not None:
+                    on_done(result)
+                self._sync_visual_states()
+                self._sync_inspector()
+                return False
+
+            GLib.idle_add(_finish)
+
+        self._engine_executor.submit(_task)
+
+    def _on_window_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
+        self._preview_pane.set_paused(not self.is_active())
+
+    def _on_gdk_monitors_changed(self, _model: object, _pos: int, _removed: int, _added: int) -> None:
+        if self._closed:
+            return
+        if self._hotplug_timer_id:
+            GLib.source_remove(self._hotplug_timer_id)
+        self._hotplug_timer_id = GLib.timeout_add(500, self._flush_hotplug_refresh)
+
+    def _flush_hotplug_refresh(self) -> bool:
+        self._hotplug_timer_id = 0
+        if not self._closed:
+            self._refresh_monitors(notify=False)
+        return False
+
     def _refresh_monitors(self, notify: bool = False) -> None:
-        self._monitors = detect_monitors()
+        self._mon_gen += 1
+        gen = self._mon_gen
+        self._refresh_mon_btn.set_sensitive(False)
+
+        def _worker() -> None:
+            # Query compositor IPC / xrandr / DRM sysfs off the GTK main thread
+            detected = detect_monitors(allow_gdk=False)
+
+            def _apply() -> bool:
+                if self._closed or gen != self._mon_gen:
+                    return False
+                self._refresh_mon_btn.set_sensitive(True)
+                # If non-GDK detectors only returned the dummy fallback, try GDK on the main thread
+                monitors = detected
+                if len(monitors) == 1 and monitors[0].name == "DP-1" and not monitors[0].hardware_id:
+                    gdk_mons = detect_monitors_gdk()
+                    if gdk_mons:
+                        monitors = gdk_mons
+                self._apply_detected_monitors(monitors, notify=notify)
+                return False
+
+            GLib.idle_add(_apply)
+
+        self._io_executor.submit(_worker)
+
+    def _apply_detected_monitors(self, monitors: list[MonitorInfo], *, notify: bool) -> None:
+        self._monitors = monitors
         self._monitor_config_keys, meta_dirty = resolve_monitor_keys(
             self._cfg, self._monitors, create_missing=True
         )
         if meta_dirty:
             self._schedule_save()
 
+        prev_selected = self._selected_monitor
         names = [m.name for m in self._monitors]
         if self._selected_monitor not in names and self._monitors:
             prim = next((m.name for m in self._monitors if m.primary), self._monitors[0].name)
             self._selected_monitor = prim
+
+        # If monitors finished loading after wallpapers on startup, sync grid selection to target monitor
+        if not prev_selected and self._selected_monitor and self._wp_by_path:
+            assign = self._get_existing_assignment(self._selected_monitor)
+            running_wp = self._engine.get_running_wallpaper(self._selected_monitor, refresh=True)
+            wp_path = running_wp or (assign.wallpaper_path if assign else "")
+            if wp_path and wp_path in self._wp_by_path:
+                self._selected_wp = self._wp_by_path[wp_path]
+                self._grid.select_path(wp_path)
 
         self._monitor_map.set_monitors(self._monitors, self._selected_monitor)
         session_lbl = "Wayland" if detect_session_type() == "wayland" else "X11"
@@ -364,33 +474,50 @@ class MainWindow(Adw.ApplicationWindow):
             f"{session_lbl} · 偵測到 {len(self._monitors)} 個螢幕\n" + " · ".join(desc_parts)
         )
         self._sync_visual_states()
+        self._sync_inspector()
         if notify:
             self._toast(f"已重新偵測到 {len(self._monitors)} 個螢幕 ({session_lbl})")
 
     def _reload_wallpapers(self) -> None:
-        self._wallpapers = scan_wallpapers(self._cfg.settings.wallpaper_dirs)
-        self._wp_by_path = {w.path: w for w in self._wallpapers}
-        self._grid.set_wallpapers(self._wallpapers)
-        self._count_lbl.set_label(f"共 {len(self._wallpapers)} 張桌布")
+        self._scan_gen += 1
+        gen = self._scan_gen
+        dirs = list(self._cfg.settings.wallpaper_dirs)
+        self._count_lbl.set_label("掃描桌布中…")
 
-        # Restore selection: prefer currently assigned wallpaper on selected monitor, else first item
-        assign = self._get_assignment(self._selected_monitor) if self._selected_monitor else None
-        target_path = ""
-        if assign and assign.wallpaper_path in self._wp_by_path:
-            target_path = assign.wallpaper_path
-        elif self._selected_wp and self._selected_wp.path in self._wp_by_path:
-            target_path = self._selected_wp.path
-        elif self._wallpapers:
-            target_path = self._wallpapers[0].path
+        def _worker() -> None:
+            items = scan_wallpapers(dirs)
 
-        if target_path:
-            self._selected_wp = self._wp_by_path[target_path]
-            self._grid.select_path(target_path)
-        else:
-            self._selected_wp = None
+            def _apply() -> bool:
+                if self._closed or gen != self._scan_gen:
+                    return False
+                self._wallpapers = items
+                self._wp_by_path = {w.path: w for w in self._wallpapers}
+                self._grid.set_wallpapers(self._wallpapers)
+                self._count_lbl.set_label(f"共 {len(self._wallpapers)} 張桌布")
 
-        self._sync_visual_states()
-        self._sync_inspector()
+                # Restore selection: prefer currently assigned wallpaper on selected monitor, else first item
+                assign = self._get_assignment(self._selected_monitor) if self._selected_monitor else None
+                target_path = ""
+                if assign and assign.wallpaper_path in self._wp_by_path:
+                    target_path = assign.wallpaper_path
+                elif self._selected_wp and self._selected_wp.path in self._wp_by_path:
+                    target_path = self._selected_wp.path
+                elif self._wallpapers:
+                    target_path = self._wallpapers[0].path
+
+                if target_path:
+                    self._selected_wp = self._wp_by_path[target_path]
+                    self._grid.select_path(target_path)
+                else:
+                    self._selected_wp = None
+
+                self._sync_visual_states()
+                self._sync_inspector()
+                return False
+
+            GLib.idle_add(_apply)
+
+        self._io_executor.submit(_worker)
 
     def _sync_visual_states(self) -> None:
         self._engine.refresh_running_state()
@@ -400,10 +527,10 @@ class MainWindow(Adw.ApplicationWindow):
         path_to_monitors: dict[str, list[tuple[str, bool]]] = {}
 
         for mon in self._monitors:
-            is_run = self._engine.is_monitor_running(mon.name)
+            is_run = self._engine.is_monitor_running(mon.name, refresh=False)
             if is_run:
                 running_monitors.add(mon.name)
-            running_wp = self._engine.get_running_wallpaper(mon.name) if is_run else ""
+            running_wp = self._engine.get_running_wallpaper(mon.name, refresh=False) if is_run else ""
             assign = self._get_existing_assignment(mon.name)
             wp_path = running_wp or (assign.wallpaper_path if assign else "")
 
@@ -418,12 +545,16 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._monitor_map.set_monitor_states(assigned_previews, assigned_titles, running_monitors)
         self._grid.update_badges(path_to_monitors)
-        self._stop_all_btn.set_sensitive(self._engine.any_running())
+        self._stop_all_btn.set_sensitive(self._busy_ops == 0 and self._engine.any_running(refresh=False))
 
     def _sync_inspector(self) -> None:
         mon = self._get_monitor_info(self._selected_monitor)
         assign = self._get_assignment(self._selected_monitor) if self._selected_monitor else None
-        is_run = self._engine.is_monitor_running(self._selected_monitor) if self._selected_monitor else False
+        is_run = (
+            self._engine.is_monitor_running(self._selected_monitor, refresh=False)
+            if self._selected_monitor
+            else False
+        )
         self._preview_pane.set_context(
             item=self._selected_wp,
             monitor=mon,
@@ -433,15 +564,21 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _on_poll_status(self) -> bool:
+        if self._closed or self._busy_ops > 0:
+            return not self._closed
         self._sync_visual_states()
-        is_run = self._engine.is_monitor_running(self._selected_monitor) if self._selected_monitor else False
+        is_run = (
+            self._engine.is_monitor_running(self._selected_monitor, refresh=False)
+            if self._selected_monitor
+            else False
+        )
         self._preview_pane.set_running_states(is_run, self._engine.is_preview_running())
         return True
 
     def _on_monitor_selected(self, monitor_name: str) -> None:
         self._selected_monitor = monitor_name
         assign = self._get_assignment(monitor_name)
-        running_wp = self._engine.get_running_wallpaper(monitor_name)
+        running_wp = self._engine.get_running_wallpaper(monitor_name, refresh=False)
         wp_path = running_wp or assign.wallpaper_path
         if wp_path and wp_path in self._wp_by_path:
             self._selected_wp = self._wp_by_path[wp_path]
@@ -457,13 +594,21 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_apply_current_monitor()
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        self._grid.set_filter(search_text=entry.get_text())
-        self._sync_visual_states()
+        text = entry.get_text()
+        if self._search_timer_id:
+            GLib.source_remove(self._search_timer_id)
+
+        def _apply() -> bool:
+            self._search_timer_id = 0
+            if not self._closed:
+                self._grid.set_filter(search_text=text)
+            return False
+
+        self._search_timer_id = GLib.timeout_add(120, _apply)
 
     def _on_filter_toggled(self, btn: Gtk.ToggleButton, key: str) -> None:
         if btn.get_active():
             self._grid.set_filter(type_filter=key)
-            self._sync_visual_states()
 
     def _on_assignment_edited(self) -> None:
         self._schedule_save()
@@ -471,20 +616,24 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_apply_current_monitor(self) -> None:
         if not self._selected_monitor or self._selected_wp is None:
             return
-        assign = self._get_assignment(self._selected_monitor)
+        mon_name = self._selected_monitor
+        assign = self._get_assignment(mon_name)
         assign.wallpaper_path = self._selected_wp.path
         save_config(self._cfg)
 
-        live_all = {mon.name: self._get_assignment(mon.name) for mon in self._monitors}
-        ok, msg = self._engine.apply_monitor(
-            self._selected_monitor,
-            assign,
-            self._cfg.settings,
-            all_assignments=live_all,
+        assign_snap = copy.deepcopy(assign)
+        settings_snap = copy.deepcopy(self._cfg.settings)
+        live_all_snap = {mon.name: copy.deepcopy(self._get_assignment(mon.name)) for mon in self._monitors}
+
+        self._run_engine_async(
+            lambda: self._engine.apply_monitor(
+                mon_name,
+                assign_snap,
+                settings_snap,
+                all_assignments=live_all_snap,
+            ),
+            on_done=lambda res: self._toast(res[1], timeout=4 if not res[0] else 2) if res else None,
         )
-        self._toast(msg, timeout=4 if not ok else 2)
-        self._sync_visual_states()
-        self._sync_inspector()
 
     def _on_apply_all(self, _btn: Gtk.Button | None = None) -> None:
         # Build active monitor assignments keyed by current session's live connector names
@@ -499,10 +648,13 @@ class MainWindow(Adw.ApplicationWindow):
             active = {self._selected_monitor: assign}
         save_config(self._cfg)
 
-        ok, msg = self._engine.apply_all(active, self._cfg.settings)
-        self._toast(msg, timeout=4 if not ok else 2)
-        self._sync_visual_states()
-        self._sync_inspector()
+        active_snap = {k: copy.deepcopy(v) for k, v in active.items()}
+        settings_snap = copy.deepcopy(self._cfg.settings)
+
+        self._run_engine_async(
+            lambda: self._engine.apply_all(active_snap, settings_snap),
+            on_done=lambda res: self._toast(res[1], timeout=4 if not res[0] else 2) if res else None,
+        )
 
     def _on_apply_selected_to_all(self, _btn: Gtk.Button) -> None:
         if self._selected_wp is None:
@@ -517,35 +669,44 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_stop_current_monitor(self) -> None:
         if not self._selected_monitor:
             return
-        self._engine.stop_monitor(self._selected_monitor)
-        self._toast(f"已停止 {self._selected_monitor} 的桌布")
-        self._sync_visual_states()
-        self._sync_inspector()
+        mon_name = self._selected_monitor
+        self._run_engine_async(
+            lambda: (self._engine.stop_monitor(mon_name), (True, f"已停止 {mon_name} 的桌布"))[1],
+            on_done=lambda res: self._toast(res[1]) if res else None,
+        )
 
     def _on_stop_all(self, _btn: Gtk.Button) -> None:
-        self._engine.stop_all()
-        self._toast("已停止全部桌布")
-        self._sync_visual_states()
-        self._sync_inspector()
+        self._run_engine_async(
+            lambda: (self._engine.stop_all(), (True, "已停止全部桌布"))[1],
+            on_done=lambda res: self._toast(res[1]) if res else None,
+        )
 
     def _on_toggle_live_preview(self) -> None:
         if self._engine.is_preview_running():
-            self._engine.stop_live_preview()
-            self._toast("已關閉即時預覽視窗")
-        else:
-            if self._selected_wp is None:
-                return
-            mon = self._get_monitor_info(self._selected_monitor)
-            assign = self._get_assignment(self._selected_monitor) if self._selected_monitor else None
-            ok, msg = self._engine.start_live_preview(
-                self._selected_wp.path,
-                self._cfg.settings,
-                assignment=assign,
-                portrait=(mon.is_portrait if mon else False),
+            self._run_engine_async(
+                lambda: (self._engine.stop_live_preview(), (True, "已關閉即時預覽視窗"))[1],
+                on_done=lambda res: self._toast(res[1]) if res else None,
             )
-            self._toast(msg, timeout=3)
-        is_run = self._engine.is_monitor_running(self._selected_monitor) if self._selected_monitor else False
-        self._preview_pane.set_running_states(is_run, self._engine.is_preview_running())
+            return
+
+        if self._selected_wp is None:
+            return
+        wp_path = self._selected_wp.path
+        mon = self._get_monitor_info(self._selected_monitor)
+        assign = self._get_assignment(self._selected_monitor) if self._selected_monitor else None
+        assign_snap = copy.deepcopy(assign) if assign is not None else None
+        settings_snap = copy.deepcopy(self._cfg.settings)
+        portrait = mon.is_portrait if mon else False
+
+        self._run_engine_async(
+            lambda: self._engine.start_live_preview(
+                wp_path,
+                settings_snap,
+                assignment=assign_snap,
+                portrait=portrait,
+            ),
+            on_done=lambda res: self._toast(res[1], timeout=4 if not res[0] else 3) if res else None,
+        )
 
     def _on_copy_cli(self) -> None:
         label, snippet = get_autostart_snippet()
@@ -574,16 +735,22 @@ class MainWindow(Adw.ApplicationWindow):
             sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
-        if self._poll_timer_id:
-            GLib.source_remove(self._poll_timer_id)
-            self._poll_timer_id = 0
-        if self._save_timer_id:
-            GLib.source_remove(self._save_timer_id)
-            self._save_timer_id = 0
+        self._closed = True
+        if self._gdk_monitors_model is not None and self._gdk_monitors_handler_id:
+            self._gdk_monitors_model.disconnect(self._gdk_monitors_handler_id)
+            self._gdk_monitors_handler_id = 0
+        for attr in ("_poll_timer_id", "_save_timer_id", "_search_timer_id", "_hotplug_timer_id"):
+            tid = getattr(self, attr)
+            if tid:
+                GLib.source_remove(tid)
+                setattr(self, attr, 0)
         save_config(self._cfg)
-        self._preview_pane.stop_animation()
-        self._engine.stop_live_preview()
+        self._preview_pane.shutdown()
+        self._monitor_map.shutdown()
         self._grid.shutdown()
+        self._engine.stop_live_preview()
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
+        self._engine_executor.shutdown(wait=False, cancel_futures=False)
         return False
 
 

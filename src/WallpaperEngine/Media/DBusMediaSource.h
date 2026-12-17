@@ -22,6 +22,7 @@ protected:
     void initialStatusFetch ();
     void detectPlayer ();
     void clearMediaState ();
+    void disconnect ();
     std::optional<std::string> resolveNameOwner (const std::string& busName);
     std::optional<std::string> queryPlaybackStatus (const std::string& player);
     bool matchesCurrentPlayer (const char* sender) const;
@@ -33,6 +34,8 @@ protected:
 
     std::optional<std::string> m_currentPlayer = std::nullopt;
     std::optional<std::string> m_currentPlayerOwner = std::nullopt;
+    bool m_pendingPlayerRefresh = false;
+    bool m_pendingMetadataFetch = false;
 
     DBusConnection* m_connection;
 };

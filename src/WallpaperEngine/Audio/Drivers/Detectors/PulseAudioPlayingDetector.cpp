@@ -1,44 +1,120 @@
 #include "PulseAudioPlayingDetector.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <cstdlib>
 #include <unistd.h>
 
 namespace WallpaperEngine::Audio::Drivers::Detectors {
 namespace {
     // how long the server gets to accept a new connection
     constexpr std::chrono::milliseconds CONNECT_TIMEOUT { 2000 };
-    // how long one query for playing streams may hold up a frame
-    constexpr std::chrono::milliseconds QUERY_TIMEOUT { 100 };
     // how long to wait before trying to reach the server again
     constexpr std::chrono::seconds RECONNECT_INTERVAL { 5 };
-    // upper bound of server events handled at the start of each frame
-    constexpr int MAX_EVENTS_PER_FRAME = 32;
+    // upper bound of non-blocking server events handled per frame
+    constexpr int MAX_EVENTS_PER_FRAME = 64;
 } // namespace
 
-void sinkInputInfoCallback (pa_context* context, const pa_sink_input_info* info, int eol, void* userdata) {
-    auto* detector = static_cast<PulseAudioPlayingDetector*> (userdata);
+void PulseAudioPlayingDetector::sinkInputInfoCallback (
+    pa_context* /*ctx*/, const pa_sink_input_info* info, int eol, void* userdata
+) {
+    if (eol != 0 || info == nullptr || userdata == nullptr) {
+	return;
+    }
 
+    static_cast<PulseAudioPlayingDetector*> (userdata)->onSinkInputInfo (info);
+}
+
+void PulseAudioPlayingDetector::subscribeCallback (
+    pa_context* ctx, pa_subscription_event_type_t type, uint32_t idx, void* userdata
+) {
+    auto* detector = static_cast<PulseAudioPlayingDetector*> (userdata);
+    if (detector == nullptr) {
+	return;
+    }
+
+    const auto facility = static_cast<pa_subscription_event_type_t> (type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK);
+    if (facility != PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
+	return;
+    }
+
+    const auto eventType = static_cast<pa_subscription_event_type_t> (type & PA_SUBSCRIPTION_EVENT_TYPE_MASK);
+    if (eventType == PA_SUBSCRIPTION_EVENT_REMOVE) {
+	detector->onSinkInputRemoved (idx);
+	return;
+    }
+
+    // Async non-blocking refresh of the single changed/new sink-input
+    if (pa_operation* op = pa_context_get_sink_input_info (ctx, idx, &sinkInputInfoCallback, detector); op != nullptr) {
+	pa_operation_unref (op);
+    }
+}
+
+void PulseAudioPlayingDetector::contextStateCallback (pa_context* ctx, void* userdata) {
+    auto* detector = static_cast<PulseAudioPlayingDetector*> (userdata);
+    if (detector == nullptr || ctx != detector->m_context) {
+	return;
+    }
+
+    if (pa_context_get_state (ctx) == PA_CONTEXT_READY) {
+	detector->onContextReady ();
+    }
+}
+
+void PulseAudioPlayingDetector::onContextReady () {
+    if (this->m_context == nullptr || this->m_subscribed) {
+	return;
+    }
+
+    this->m_activeOtherStreams.clear ();
+    this->m_subscribed = true;
+
+    pa_context_set_subscribe_callback (this->m_context, &subscribeCallback, this);
+
+    if (pa_operation* subOp = pa_context_subscribe (this->m_context, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr);
+	subOp != nullptr) {
+	pa_operation_unref (subOp);
+    }
+
+    // Seed initial state asynchronously once upon connect
+    if (pa_operation* listOp = pa_context_get_sink_input_info_list (this->m_context, &sinkInputInfoCallback, this);
+	listOp != nullptr) {
+	pa_operation_unref (listOp);
+    }
+}
+
+void PulseAudioPlayingDetector::onSinkInputInfo (const pa_sink_input_info* info) {
     if (info == nullptr) {
 	return;
     }
 
-    if (info->proplist == nullptr) {
-	return;
+    // Ignore corked (paused) streams, muted streams, zero-volume streams, and our own process.
+    bool isAudibleOther = false;
+    if (info->corked == 0 && info->mute == 0 && pa_cvolume_avg (&info->volume) != PA_VOLUME_MUTED
+	&& info->proplist != nullptr) {
+	const char* pidStr = pa_proplist_gets (info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
+	if (pidStr != nullptr && std::strtol (pidStr, nullptr, 10) != getpid ()) {
+	    isAudibleOther = true;
+	}
     }
 
-    // get processid
-    const char* value = pa_proplist_gets (info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
-
-    if (value && strtol (value, nullptr, 10) != getpid () && pa_cvolume_avg (&info->volume) != PA_VOLUME_MUTED) {
-	detector->setIsPlaying (true);
+    if (isAudibleOther) {
+	this->m_activeOtherStreams.insert (info->index);
+    } else {
+	this->m_activeOtherStreams.erase (info->index);
     }
 }
+
+void PulseAudioPlayingDetector::onSinkInputRemoved (uint32_t index) { this->m_activeOtherStreams.erase (index); }
 
 PulseAudioPlayingDetector::PulseAudioPlayingDetector (
     Application::ApplicationContext& appContext,
     const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
 ) : AudioPlayingDetector (appContext, fullscreenDetector) {
     this->m_mainloop = pa_mainloop_new ();
+    if (this->m_mainloop == nullptr) {
+	sLog.error ("Failed to allocate PulseAudio mainloop for audio detection");
+	return;
+    }
     this->m_mainloopApi = pa_mainloop_get_api (this->m_mainloop);
 
     this->connect ();
@@ -47,8 +123,9 @@ PulseAudioPlayingDetector::PulseAudioPlayingDetector (
 PulseAudioPlayingDetector::~PulseAudioPlayingDetector () {
     this->disconnect ();
 
-    if (this->m_mainloop) {
+    if (this->m_mainloop != nullptr) {
 	pa_mainloop_free (this->m_mainloop);
+	this->m_mainloop = nullptr;
     }
 }
 
@@ -56,46 +133,41 @@ bool PulseAudioPlayingDetector::isConnected () const {
     return this->m_context != nullptr && pa_context_get_state (this->m_context) == PA_CONTEXT_READY;
 }
 
-template <typename Predicate>
-bool PulseAudioPlayingDetector::iterateUntil (Predicate done, const std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now () + timeout;
-
-    while (!done ()) {
-	const auto now = std::chrono::steady_clock::now ();
-
-	if (now >= deadline) {
-	    return false;
-	}
-
-	const auto remaining = std::chrono::duration_cast<std::chrono::microseconds> (deadline - now);
-
-	// same steps as pa_mainloop_iterate, but never blocks past the deadline
-	if (pa_mainloop_prepare (this->m_mainloop, static_cast<int> (remaining.count ())) < 0
-	    || pa_mainloop_poll (this->m_mainloop) < 0 || pa_mainloop_dispatch (this->m_mainloop) < 0) {
-	    return done ();
-	}
+void PulseAudioPlayingDetector::connect () {
+    if (this->m_mainloopApi == nullptr) {
+	return;
     }
 
-    return true;
-}
-
-void PulseAudioPlayingDetector::connect () {
     const auto now = std::chrono::steady_clock::now ();
 
     this->m_connectStarted = now;
     this->m_nextConnectAttempt = now + RECONNECT_INTERVAL;
+    this->m_subscribed = false;
+    this->m_activeOtherStreams.clear ();
     this->m_context = pa_context_new (this->m_mainloopApi, "wallpaperengine");
 
-    if (this->m_context == nullptr || pa_context_connect (this->m_context, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+    if (this->m_context == nullptr) {
+	this->connectionFailed ();
+	return;
+    }
+
+    pa_context_set_state_callback (this->m_context, &contextStateCallback, this);
+
+    if (pa_context_connect (this->m_context, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
 	this->connectionFailed ();
     }
 }
 
 void PulseAudioPlayingDetector::disconnect () {
+    this->m_activeOtherStreams.clear ();
+    this->m_subscribed = false;
+
     if (this->m_context == nullptr) {
 	return;
     }
 
+    pa_context_set_state_callback (this->m_context, nullptr, nullptr);
+    pa_context_set_subscribe_callback (this->m_context, nullptr, nullptr);
     pa_context_disconnect (this->m_context);
     pa_context_unref (this->m_context);
     this->m_context = nullptr;
@@ -112,65 +184,40 @@ void PulseAudioPlayingDetector::connectionFailed () {
 
 void PulseAudioPlayingDetector::update () {
     if (!this->getApplicationContext ().settings.audio.automute) {
-	return this->setIsPlaying (false);
-    }
-    if (this->getFullscreenDetector ().anythingFullscreen ()) {
-	return this->setIsPlaying (true);
+	this->setIsPlaying (false);
+	return;
     }
 
-    // reset playing state
-    this->setIsPlaying (false);
+    if (this->m_mainloop != nullptr) {
+	// Drain all pending non-blocking subscription/info events without stalling the render loop.
+	for (int event = 0; event < MAX_EVENTS_PER_FRAME && pa_mainloop_iterate (this->m_mainloop, 0, nullptr) > 0;
+	     event++) { }
 
-    // handle whatever the server sent since the last frame without waiting for more
-    for (int event = 0; event < MAX_EVENTS_PER_FRAME && pa_mainloop_iterate (this->m_mainloop, 0, nullptr) > 0;
-	 event++) { }
-
-    // the server can go away at any time (e.g. when it's restarted), so keep reconnecting until it's back
-    if (!this->isConnected ()) {
-	if (this->m_context == nullptr) {
-	    if (std::chrono::steady_clock::now () >= this->m_nextConnectAttempt) {
-		this->connect ();
+	if (!this->isConnected ()) {
+	    if (this->m_context == nullptr) {
+		if (std::chrono::steady_clock::now () >= this->m_nextConnectAttempt) {
+		    this->connect ();
+		}
+	    } else {
+		const bool connecting = PA_CONTEXT_IS_GOOD (pa_context_get_state (this->m_context));
+		if (!connecting || std::chrono::steady_clock::now () - this->m_connectStarted >= CONNECT_TIMEOUT) {
+		    this->connectionFailed ();
+		}
 	    }
-
-	    return;
+	} else {
+	    if (this->m_unreachable) {
+		sLog.out ("Reconnected to the PulseAudio server, detection of playing audio resumed");
+		this->m_unreachable = false;
+	    }
+	    if (!this->m_subscribed) {
+		this->onContextReady ();
+	    }
 	}
-
-	const bool connecting = PA_CONTEXT_IS_GOOD (pa_context_get_state (this->m_context));
-
-	// a server that doesn't finish the handshake in time is treated like a missing one
-	if (!connecting || std::chrono::steady_clock::now () - this->m_connectStarted >= CONNECT_TIMEOUT) {
-	    this->connectionFailed ();
-	}
-
-	return;
     }
 
-    if (this->m_unreachable) {
-	sLog.out ("Reconnected to the PulseAudio server, detection of playing audio resumed");
-	this->m_unreachable = false;
-    }
-
-    // libpulse returns no operation when the connection has died since the last frame
-    pa_operation* op = pa_context_get_sink_input_info_list (this->m_context, sinkInputInfoCallback, this);
-
-    if (op == nullptr) {
-	this->connectionFailed ();
-	return;
-    }
-
-    // wait until the list is complete, the callback marks anything that's playing
-    const bool done
-	= this->iterateUntil ([op] { return pa_operation_get_state (op) != PA_OPERATION_RUNNING; }, QUERY_TIMEOUT);
-
-    if (!done) {
-	pa_operation_cancel (op);
-    }
-
-    pa_operation_unref (op);
-
-    // a server that stops answering is dropped too, instead of holding up every frame
-    if (!done) {
-	this->connectionFailed ();
-    }
+    // Compute final state locally and publish via a single atomic store (no per-frame false blip).
+    const bool mutedByOtherAudio
+	= this->getFullscreenDetector ().anythingFullscreen () || !this->m_activeOtherStreams.empty ();
+    this->setIsPlaying (mutedByOtherAudio);
 }
 } // namespace WallpaperEngine::Audio::Drivers::Detectors

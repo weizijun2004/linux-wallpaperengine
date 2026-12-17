@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:9}
+Release:        %{?pkg_release}%{!?pkg_release:10}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -25,6 +25,7 @@ Requires:       typelib(Gtk) = 4.0
 Requires:       typelib(PangoCairo) = 1.0
 Requires:       typelib(GdkPixbuf) = 2.0
 Recommends:     xrandr
+Recommends:     wlr-randr
 
 %description
 Linux Wallpaper Engine with enhanced SceneScript, Puppet, CText, Web (CEF),
@@ -97,33 +98,30 @@ install -m 0644 "%{workspace_dir}"/gui/widgets/*.py "${GUI_DIR}/widgets/"
 chmod 0755 "${GUI_DIR}/cli.py" "${GUI_DIR}/main.py"
 python3 -m compileall -q -f -d "%{_datadir}/linux-wallpaperengine-gui" "${GUI_DIR}"
 
-# 3. Install /usr/bin wrappers
-cat > "%{buildroot}%{_bindir}/linux-wallpaperengine" << 'EOF'
+# 3. Install /usr/bin wrappers (expand %%{_libdir}/%%{_datadir} instead of hardcoding /usr/lib64)
+cat > "%{buildroot}%{_bindir}/linux-wallpaperengine" << EOF
 #!/usr/bin/env bash
-if [[ -z "${XDG_SESSION_TYPE:-}" ]]; then
-    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+if [[ -z "\${XDG_SESSION_TYPE:-}" ]]; then
+    if [[ -n "\${WAYLAND_DISPLAY:-}" || -n "\${NIRI_SOCKET:-}" || -n "\${HYPRLAND_INSTANCE_SIGNATURE:-}" || -n "\${SWAYSOCK:-}" ]]; then
         export XDG_SESSION_TYPE="wayland"
     else
         export XDG_SESSION_TYPE="x11"
     fi
 fi
-export __GL_THREADED_OPTIMIZATIONS="${__GL_THREADED_OPTIMIZATIONS:-0}"
-exec /usr/lib64/linux-wallpaperengine/linux-wallpaperengine "$@"
+export __GL_THREADED_OPTIMIZATIONS="\${__GL_THREADED_OPTIMIZATIONS:-0}"
+exec %{_libdir}/linux-wallpaperengine/linux-wallpaperengine "\$@"
 EOF
 chmod 0755 "%{buildroot}%{_bindir}/linux-wallpaperengine"
 
-cat > "%{buildroot}%{_bindir}/linux-wallpaperengine-gui" << 'EOF'
+cat > "%{buildroot}%{_bindir}/linux-wallpaperengine-gui" << EOF
 #!/usr/bin/env bash
-if [[ -z "${XDG_SESSION_TYPE:-}" ]]; then
-    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+if [[ -z "\${XDG_SESSION_TYPE:-}" ]]; then
+    if [[ -n "\${WAYLAND_DISPLAY:-}" || -n "\${NIRI_SOCKET:-}" || -n "\${HYPRLAND_INSTANCE_SIGNATURE:-}" || -n "\${SWAYSOCK:-}" ]]; then
         export XDG_SESSION_TYPE="wayland"
-    else
-        export XDG_SESSION_TYPE="x11"
     fi
 fi
-export GDK_DEBUG="${GDK_DEBUG:-no-portals}"
-export __GL_THREADED_OPTIMIZATIONS="${__GL_THREADED_OPTIMIZATIONS:-0}"
-exec python3 /usr/share/linux-wallpaperengine-gui/cli.py "$@"
+export __GL_THREADED_OPTIMIZATIONS="\${__GL_THREADED_OPTIMIZATIONS:-0}"
+exec python3 %{_datadir}/linux-wallpaperengine-gui/cli.py "\$@"
 EOF
 chmod 0755 "%{buildroot}%{_bindir}/linux-wallpaperengine-gui"
 
@@ -142,6 +140,19 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Thu Dec 17 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-10
+- Architecture & stability overhaul (Stages 1-4):
+  - Unified poll() + signalfd event loop, pause-aware SimClock, and shared-wl_display
+    Wayland fullscreen detector with proper EGL/buffer-scale commit order.
+  - Event-driven PipeWire/PulseAudio automute & visualizer, thread-safe SDL audio,
+    safe D-Bus MPRIS2 disconnect handling, and hardened JSON/binary/texture parsers.
+  - Real _rt_FullDepthBuffer, RAII CPass/ShaderUnit/ScriptEngine safety, MPV zero-copy
+    Wayland/X11 hwdec + mpv_render_context_update(), CEF WasHidden & dirty-rect uploads,
+    dual-layer shader transpile cache, lazy CImage FBOs, and Wayland/X11 mouse Y fix.
+  - Async GTK4 GUI (non-blocking apply/stop/scan/preview/MonitorMap), GDK4 monitor
+    hotplug, flock atomic config/PID state with PID start-time verification, EDID-first
+    monitor matching, Pango escaping, and native xdg-desktop-portal support.
+
 * Thu Dec 17 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-9
 - Fix Wayland output hotplug and DPMS sleep/wake recovery: handle
   wl_registry.global_remove and newly advertised wl_output globals by

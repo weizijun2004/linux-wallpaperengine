@@ -1,20 +1,12 @@
-#include <csignal>
+#include <cstring>
 #include <iostream>
+#include <memory>
 
 #include "WallpaperEngine/Application/ApplicationContext.h"
+#include "WallpaperEngine/Application/EventLoop.h"
 #include "WallpaperEngine/Application/WallpaperApplication.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/WebBrowser/WebBrowserContext.h"
-
-WallpaperEngine::Application::WallpaperApplication* app;
-
-void signalhandler (const int sig) {
-    if (app == nullptr) {
-	return;
-    }
-
-    app->signal (sig);
-}
 
 void initLogging () {
     sLog.addOutput (new std::ostream (std::cout.rdbuf ()));
@@ -34,12 +26,12 @@ int main (int argc, char* argv[]) {
 	const std::string typeUtility = "--type=utility";
 
 	for (int i = 1; i < argc; i++) {
-	    if (strncmp (typeZygote.c_str (), argv[i], typeZygote.size ()) == 0) {
+	    if (std::strncmp (typeZygote.c_str (), argv[i], typeZygote.size ()) == 0) {
 		enableLogging = false;
 		break;
 	    }
 
-	    if (strncmp (typeUtility.c_str (), argv[i], typeUtility.size ()) == 0) {
+	    if (std::strncmp (typeUtility.c_str (), argv[i], typeUtility.size ()) == 0) {
 		enableLogging = false;
 		break;
 	    }
@@ -53,28 +45,21 @@ int main (int argc, char* argv[]) {
 
 	appContext.loadSettingsFromArgv ();
 
-	app = new WallpaperEngine::Application::WallpaperApplication (appContext);
+	// Block SIGINT/SIGTERM before WallpaperApplication spawns background threads (CEF/SDL/MPV)
+	// so every thread inherits the mask and EventLoop's signalfd catches signals synchronously.
+	if (!appContext.settings.general.onlyListProperties) {
+	    WallpaperEngine::Application::EventLoop::blockTerminationSignals ();
+	}
+
+	auto app = std::make_unique<WallpaperEngine::Application::WallpaperApplication> (appContext);
 
 	// halt if the list-properties option was specified
 	if (appContext.settings.general.onlyListProperties) {
-	    delete app;
 	    return 0;
 	}
 
-	// attach signals to gracefully stop
-	std::signal (SIGINT, signalhandler);
-	std::signal (SIGTERM, signalhandler);
-	std::signal (SIGKILL, signalhandler);
-
 	// show the wallpaper application
 	app->show ();
-
-	// remove signal handlers before destroying app
-	std::signal (SIGINT, SIG_DFL);
-	std::signal (SIGTERM, SIG_DFL);
-	std::signal (SIGKILL, SIG_DFL);
-
-	delete app;
 
 	return 0;
     } catch (const std::exception& e) {

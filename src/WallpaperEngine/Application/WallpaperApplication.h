@@ -5,6 +5,8 @@
 #include <thread>
 
 #include "WallpaperEngine/Application/ApplicationContext.h"
+#include "WallpaperEngine/Application/EventLoop.h"
+#include "WallpaperEngine/Application/SimClock.h"
 #include "WallpaperEngine/Assets/AssetLocator.h"
 
 #include "WallpaperEngine/Render/CWallpaper.h"
@@ -162,6 +164,7 @@ private:
     std::vector<std::size_t> buildPlaylistOrder (const ApplicationContext::PlaylistDefinition& definition);
     void ensureBrowserForProject (const Project& project);
     bool makeAnyViewportCurrent () const;
+    [[nodiscard]] int computeWaitTimeoutMs () const;
 
     /** The application context that contains the current app settings */
     ApplicationContext& m_context;
@@ -179,11 +182,23 @@ private:
     std::unique_ptr<WallpaperEngine::WebBrowser::WebBrowserContext> m_browserContext = nullptr;
     std::unique_ptr<WallpaperEngine::Media::MediaSource> m_mediaSource = nullptr;
     std::mt19937 m_playlistRng { std::random_device {}() };
+    EventLoop m_eventLoop {};
+    SimClock m_simClock {};
+    std::vector<EventLoop::Watch> m_pollWatches {};
+    EventLoop::TimePoint m_nextFrameDeadline {};
+    bool m_loopInitialized = false;
     bool m_isPaused = false;
     bool m_screenShotTaken = false;
     uint32_t m_nextFrameScreenshot = 0;
     std::chrono::steady_clock::time_point m_pauseStart {};
     GLuint m_destinationFramebuffer = 0;
     mutable std::thread m_screenshotThread;
+#if DEMOMODE
+    int m_demoWidth = 0;
+    int m_demoHeight = 0;
+    std::vector<uint8_t> m_demoPixels {};
+    bool m_demoInitialized = false;
+    int m_demoFrame = 0;
+#endif /* DEMOMODE */
 };
 } // namespace WallpaperEngine::Application

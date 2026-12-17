@@ -19,6 +19,10 @@ public:
     ~RenderHandler () override = default;
 
     void detach () { this->m_webdata = nullptr; }
+    void resetTextureSize () {
+	this->m_texWidth = 0;
+	this->m_texHeight = 0;
+    }
 
     //! \brief CefRenderHandler interface
     void GetViewRect (CefRefPtr<CefBrowser> browser, CefRect& rect) override;
@@ -35,6 +39,8 @@ public:
 
 private:
     WallpaperEngine::Render::Wallpapers::CWeb* m_webdata = nullptr;
+    int m_texWidth = 0;
+    int m_texHeight = 0;
 
     [[nodiscard]] int getWidth () const;
     [[nodiscard]] int getHeight () const;

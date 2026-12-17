@@ -2,6 +2,7 @@
 
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/Drivers/VideoFactories.h"
+#include "WallpaperEngine/Render/Drivers/WaylandOpenGLDriver.h"
 
 #define class _class
 #define namespace _namespace
@@ -15,7 +16,9 @@ extern "C" {
 #undef static
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <poll.h>
 #include <set>
 #include <string>
 #include <string_view>
@@ -243,6 +246,10 @@ void WaylandFullScreenDetector::attachXdgOutput (WaylandOutputBinding* binding) 
 void handleGlobal (void* data, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
     const auto detector = static_cast<WaylandFullScreenDetector*> (data);
     if (strcmp (interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+	if (detector->m_toplevelManager != nullptr) {
+	    zwlr_foreign_toplevel_manager_v1_destroy (detector->m_toplevelManager);
+	    detector->m_toplevelManager = nullptr;
+	}
 	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 3u));
 	detector->m_toplevelManager = static_cast<zwlr_foreign_toplevel_manager_v1*> (
 	    wl_registry_bind (registry, name, &zwlr_foreign_toplevel_manager_v1_interface, bindVersion)
@@ -252,7 +259,7 @@ void handleGlobal (void* data, struct wl_registry* registry, uint32_t name, cons
 		detector->m_toplevelManager, &toplevelManagerListener, detector
 	    );
 	}
-    } else if (strcmp (interface, wl_output_interface.name) == 0) {
+    } else if (detector->m_ownsDisplay && strcmp (interface, wl_output_interface.name) == 0) {
 	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 4u));
 	auto* output = static_cast<wl_output*> (wl_registry_bind (registry, name, &wl_output_interface, bindVersion));
 	if (output) {
@@ -267,7 +274,11 @@ void handleGlobal (void* data, struct wl_registry* registry, uint32_t name, cons
 	    detector->m_outputs[name] = binding;
 	    detector->attachXdgOutput (binding);
 	}
-    } else if (strcmp (interface, zxdg_output_manager_v1_interface.name) == 0) {
+    } else if (detector->m_ownsDisplay && strcmp (interface, zxdg_output_manager_v1_interface.name) == 0) {
+	if (detector->m_xdgOutputManager != nullptr) {
+	    zxdg_output_manager_v1_destroy (detector->m_xdgOutputManager);
+	    detector->m_xdgOutputManager = nullptr;
+	}
 	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 3u));
 	detector->m_xdgOutputManager = static_cast<zxdg_output_manager_v1*> (
 	    wl_registry_bind (registry, name, &zxdg_output_manager_v1_interface, bindVersion)
@@ -309,24 +320,50 @@ constexpr struct wl_registry_listener registryListener = {
     .global_remove = handleGlobalRemoved,
 };
 
-WaylandFullScreenDetector::WaylandFullScreenDetector (Application::ApplicationContext& appContext) :
-    FullScreenDetector (appContext) {
-    m_display = wl_display_connect (nullptr);
-    if (!m_display) {
-	sLog.exception ("Failed to query wayland display");
+WaylandFullScreenDetector::WaylandFullScreenDetector (
+    Application::ApplicationContext& appContext, VideoDriver& driver
+) : FullScreenDetector (appContext) {
+    if (auto* wlDriver = dynamic_cast<WaylandOpenGLDriver*> (&driver);
+	wlDriver != nullptr && wlDriver->getWaylandContext ()->display != nullptr) {
+	// Option A: share WaylandOpenGLDriver's existing wl_display and wl_output bindings.
+	this->m_driver = wlDriver;
+	this->m_display = wlDriver->getWaylandContext ()->display;
+	this->m_ownsDisplay = false;
+	this->m_driver->setOutputRemovedCallback ([this] (wl_output* removedOutput) {
+	    for (auto* toplevel : this->m_toplevels) {
+		toplevel->outputs.erase (removedOutput);
+	    }
+	});
+    } else {
+	// Fallback when running a non-Wayland driver (e.g. GLFW preview window) inside a Wayland session.
+	this->m_display = wl_display_connect (nullptr);
+	if (!this->m_display) {
+	    sLog.exception ("Failed to query wayland display");
+	}
+	this->m_ownsDisplay = true;
     }
 
-    m_registry = wl_display_get_registry (m_display);
-    wl_registry_add_listener (m_registry, &registryListener, this);
-    wl_display_roundtrip (m_display); // bind globals (toplevel manager, outputs, xdg-output)
-    if (!m_toplevelManager) {
+    this->m_registry = wl_display_get_registry (this->m_display);
+    wl_registry_add_listener (this->m_registry, &registryListener, this);
+    wl_display_roundtrip (this->m_display); // bind globals (toplevel manager, plus outputs if standalone)
+    if (!this->m_toplevelManager) {
 	sLog.out ("Fullscreen detection not supported by your Wayland compositor");
     } else {
-	wl_display_roundtrip (m_display); // load output names and initial toplevel states
+	wl_display_roundtrip (this->m_display); // load initial toplevel states (and output names if standalone)
     }
 }
 
 WaylandFullScreenDetector::~WaylandFullScreenDetector () {
+    if (this->m_readPrepared && this->m_display != nullptr) {
+	wl_display_cancel_read (this->m_display);
+	this->m_readPrepared = false;
+    }
+
+    if (this->m_driver != nullptr) {
+	this->m_driver->setOutputRemovedCallback (nullptr);
+	this->m_driver = nullptr;
+    }
+
     for (auto* toplevel : this->m_toplevels) {
 	if (toplevel->handle != nullptr) {
 	    zwlr_foreign_toplevel_handle_v1_destroy (toplevel->handle);
@@ -359,10 +396,70 @@ WaylandFullScreenDetector::~WaylandFullScreenDetector () {
 	wl_registry_destroy (this->m_registry);
 	this->m_registry = nullptr;
     }
-    if (this->m_display != nullptr) {
+    if (this->m_ownsDisplay && this->m_display != nullptr) {
 	wl_display_disconnect (this->m_display);
-	this->m_display = nullptr;
     }
+    this->m_display = nullptr;
+}
+
+void WaylandFullScreenDetector::prepareEventWait (std::vector<Application::EventLoop::Watch>& watches) {
+    // When sharing WaylandOpenGLDriver's wl_display, the driver already polls and dispatches it.
+    if (!this->m_ownsDisplay || this->m_display == nullptr || this->m_toplevelManager == nullptr) {
+	return;
+    }
+
+    this->m_pollRevents = 0;
+    this->m_readPrepared = false;
+
+    while (wl_display_prepare_read (this->m_display) != 0) {
+	if (wl_display_dispatch_pending (this->m_display) == -1) {
+	    return;
+	}
+    }
+
+    short events = Application::EventLoop::READABLE;
+    while (wl_display_flush (this->m_display) == -1) {
+	if (errno == EAGAIN) {
+	    events |= Application::EventLoop::WRITABLE;
+	    break;
+	}
+	if (errno == EINTR) {
+	    continue;
+	}
+	wl_display_cancel_read (this->m_display);
+	return;
+    }
+
+    this->m_readPrepared = true;
+    watches.push_back (Application::EventLoop::Watch {
+	.fd = wl_display_get_fd (this->m_display),
+	.events = events,
+	.onReady = [this] (short revents) { this->m_pollRevents = revents; },
+    });
+}
+
+void WaylandFullScreenDetector::processEvents () {
+    if (!this->m_ownsDisplay || this->m_display == nullptr) {
+	return;
+    }
+
+    if (this->m_readPrepared) {
+	this->m_readPrepared = false;
+	const short revents = this->m_pollRevents;
+	this->m_pollRevents = 0;
+
+	if ((revents & POLLIN) != 0) {
+	    wl_display_read_events (this->m_display);
+	} else {
+	    wl_display_cancel_read (this->m_display);
+	}
+
+	if ((revents & POLLOUT) != 0) {
+	    wl_display_flush (this->m_display);
+	}
+    }
+
+    wl_display_dispatch_pending (this->m_display);
 }
 
 bool WaylandFullScreenDetector::anythingFullscreen () const {
@@ -370,18 +467,33 @@ bool WaylandFullScreenDetector::anythingFullscreen () const {
 	return false;
     }
 
-    wl_display_roundtrip (this->m_display);
-
+    // Pure in-memory check: events are already dispatched by EventLoop (no per-frame roundtrip).
     const auto& ctx = this->getApplicationContext ();
     std::set<std::string> managedOutputs;
-    for (const auto& [screen, _] : ctx.settings.general.screenBackgrounds) {
-	if (screen.rfind ("span:", 0) != 0) {
-	    managedOutputs.insert (screen);
+
+    if (this->m_driver != nullptr) {
+	// Only consider currently connected outputs that have active layer surfaces on this instance,
+	// so disconnecting a secondary monitor (or DPMS sleep) never blocks fullscreen pause on the remaining one.
+	for (const auto& [screenName, viewport] : this->m_driver->getOutput ().getViewports ()) {
+	    if (viewport != nullptr && !screenName.empty ()) {
+		managedOutputs.insert (screenName);
+	    }
 	}
-    }
-    for (const auto& spanGroup : ctx.settings.general.spanGroups) {
-	for (const auto& screen : spanGroup.screens) {
-	    managedOutputs.insert (screen);
+	if (managedOutputs.empty ()) {
+	    return false;
+	}
+    } else {
+	for (const auto& [screen, _] : ctx.settings.general.screenBackgrounds) {
+	    if (!screen.empty () && screen.rfind ("span:", 0) != 0) {
+		managedOutputs.insert (screen);
+	    }
+	}
+	for (const auto& spanGroup : ctx.settings.general.spanGroups) {
+	    for (const auto& screen : spanGroup.screens) {
+		if (!screen.empty ()) {
+		    managedOutputs.insert (screen);
+		}
+	    }
 	}
     }
 
@@ -406,9 +518,16 @@ bool WaylandFullScreenDetector::anythingFullscreen () const {
 	}
 
 	for (wl_output* out : toplevel->outputs) {
-	    const auto it = this->m_outputNames.find (out);
-	    if (it != this->m_outputNames.end () && managedOutputs.contains (it->second)) {
-		coveredOutputs.insert (it->second);
+	    if (this->m_driver != nullptr) {
+		const std::string outName = this->m_driver->findOutputName (out);
+		if (!outName.empty () && managedOutputs.contains (outName)) {
+		    coveredOutputs.insert (outName);
+		}
+	    } else {
+		const auto it = this->m_outputNames.find (out);
+		if (it != this->m_outputNames.end () && managedOutputs.contains (it->second)) {
+		    coveredOutputs.insert (it->second);
+		}
 	    }
 	}
 
@@ -424,8 +543,8 @@ void WaylandFullScreenDetector::reset () { }
 
 __attribute__ ((constructor)) void registerWaylandFullscreenDetector () {
     sVideoFactories.registerFullscreenDetector (
-	"wayland", [] (ApplicationContext& context, VideoDriver&) -> std::unique_ptr<FullScreenDetector> {
-	    return std::make_unique<WaylandFullScreenDetector> (context);
+	"wayland", [] (ApplicationContext& context, VideoDriver& driver) -> std::unique_ptr<FullScreenDetector> {
+	    return std::make_unique<WaylandFullScreenDetector> (context, driver);
 	}
     );
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 import gi
@@ -14,6 +15,10 @@ from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk, Pango
 from config import get_autostart_snippet
 from models import MonitorAssignment, MonitorInfo, WallpaperItem, WallpaperProperty
 from widgets import pixbuf_to_texture
+
+
+def _esc(text: str) -> str:
+    return GLib.markup_escape_text(str(text), -1)
 
 SCALING_OPTIONS = [
     ("fill", "填滿 (fill)"),
@@ -68,10 +73,17 @@ class PreviewPane(Gtk.Box):
         self._current_assignment: MonitorAssignment | None = None
         self._updating_ui = False
 
-        # GIF animation state
+        # GIF animation & async media loading state
         self._anim: GdkPixbuf.PixbufAnimation | None = None
         self._anim_iter: GdkPixbuf.PixbufAnimationIter | None = None
         self._anim_timer_id: int = 0
+        self._anim_paused: bool = False
+        self._media_gen: int = 0
+        self._media_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wp-preview")
+        self._closed: bool = False
+        self._busy: bool = False
+        self._monitor_running: bool = False
+        self._preview_running: bool = False
 
         self._stack = Gtk.Stack()
         self._stack.set_vexpand(True)
@@ -267,39 +279,94 @@ class PreviewPane(Gtk.Box):
         self._anim = None
         self._anim_iter = None
 
+    def set_paused(self, paused: bool) -> None:
+        """Pause GIF decoding/ticks while the window is unfocused or hidden."""
+        if self._anim_paused == paused:
+            return
+        self._anim_paused = paused
+        if paused:
+            if self._anim_timer_id:
+                GLib.source_remove(self._anim_timer_id)
+                self._anim_timer_id = 0
+        elif self._anim_iter is not None and self._anim_timer_id == 0:
+            self._anim_timer_id = GLib.timeout_add(33, self._tick_gif)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._media_gen += 1
+        self.stop_animation()
+        self._media_executor.shutdown(wait=False, cancel_futures=True)
+
     def _start_preview_media(self, item: WallpaperItem) -> None:
         self.stop_animation()
+        self._media_gen += 1
+        gen = self._media_gen
+
         if not item.preview_path:
             self._picture.set_paintable(None)
             self._preview_tag.set_visible(False)
             return
 
-        if item.is_gif_preview:
-            try:
-                anim = GdkPixbuf.PixbufAnimation.new_from_file(item.preview_path)
-                if anim is not None and not anim.is_static_image():
+        preview_path = item.preview_path
+        is_gif = item.is_gif_preview
+        self._preview_tag.set_label("載入預覽中…")
+        self._preview_tag.set_visible(True)
+
+        def _worker() -> None:
+            if self._closed or gen != self._media_gen:
+                return
+            anim: GdkPixbuf.PixbufAnimation | None = None
+            static_pb: GdkPixbuf.Pixbuf | None = None
+            if is_gif:
+                try:
+                    loaded = GdkPixbuf.PixbufAnimation.new_from_file(preview_path)
+                    if loaded is not None and not loaded.is_static_image():
+                        anim = loaded
+                    elif loaded is not None:
+                        static_pb = loaded.get_static_image()
+                except Exception:
+                    anim = None
+            if anim is None and static_pb is None:
+                try:
+                    static_pb = GdkPixbuf.Pixbuf.new_from_file(preview_path)
+                except Exception:
+                    static_pb = None
+
+            if self._closed or gen != self._media_gen:
+                return
+
+            def _apply() -> bool:
+                if self._closed or gen != self._media_gen:
+                    return False
+                if anim is not None:
                     self._anim = anim
                     self._anim_iter = anim.get_iter(None)
                     self._preview_tag.set_label("GIF 動態預覽")
                     self._preview_tag.set_visible(True)
-                    self._tick_gif()
-                    return
-            except Exception:
-                pass
+                    pb = self._anim_iter.get_pixbuf()
+                    if pb is not None:
+                        self._picture.set_paintable(pixbuf_to_texture(pb))
+                    if not self._anim_paused:
+                        delay = self._anim_iter.get_delay_time()
+                        if delay >= 0:
+                            self._anim_timer_id = GLib.timeout_add(max(33, min(delay, 1000)), self._tick_gif)
+                    return False
 
-        # Static image fallback
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file(item.preview_path)
-            if pb is not None:
-                self._picture.set_paintable(pixbuf_to_texture(pb))
-        except Exception:
-            self._picture.set_paintable(None)
-        self._preview_tag.set_label("靜態縮圖")
-        self._preview_tag.set_visible(True)
+                if static_pb is not None:
+                    self._picture.set_paintable(pixbuf_to_texture(static_pb))
+                else:
+                    self._picture.set_paintable(None)
+                self._preview_tag.set_label("靜態縮圖")
+                self._preview_tag.set_visible(True)
+                return False
+
+            GLib.idle_add(_apply)
+
+        self._media_executor.submit(_worker)
 
     def _tick_gif(self) -> bool:
         self._anim_timer_id = 0
-        if self._anim_iter is None:
+        if self._anim_iter is None or self._anim_paused or self._closed:
             return False
         self._anim_iter.advance(None)
         pb = self._anim_iter.get_pixbuf()
@@ -368,8 +435,16 @@ class PreviewPane(Gtk.Box):
         self._sync_assignment_controls()
         self._rebuild_properties(item, assignment)
 
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._apply_btn.set_sensitive(not busy)
+        self._stop_btn.set_sensitive((not busy) and self._monitor_running)
+        self._live_btn.set_sensitive(not busy)
+
     def set_running_states(self, monitor_running: bool, preview_running: bool) -> None:
-        self._stop_btn.set_sensitive(monitor_running)
+        self._monitor_running = monitor_running
+        self._preview_running = preview_running
+        self._stop_btn.set_sensitive((not self._busy) and monitor_running)
         self._live_btn.set_label("關閉預覽視窗" if preview_running else "即時視窗預覽")
 
     def _sync_assignment_controls(self) -> None:
@@ -419,8 +494,9 @@ class PreviewPane(Gtk.Box):
         wp_path: str,
         override_val: str | None,
     ) -> Gtk.Widget | None:
+        safe_title = _esc(prop.label)
         if prop.prop_type == "bool":
-            row = Adw.SwitchRow(title=prop.label)
+            row = Adw.SwitchRow(title=safe_title)
             active = (
                 override_val in ("1", "true", "True")
                 if override_val is not None
@@ -438,7 +514,7 @@ class PreviewPane(Gtk.Box):
             return row
 
         if prop.prop_type == "slider":
-            row = Adw.ActionRow(title=prop.label)
+            row = Adw.ActionRow(title=safe_title)
             scale = Gtk.Scale.new_with_range(
                 Gtk.Orientation.HORIZONTAL, prop.min_val, prop.max_val, prop.step
             )
@@ -466,7 +542,7 @@ class PreviewPane(Gtk.Box):
             return row
 
         if prop.prop_type == "combo":
-            row = Adw.ComboRow(title=prop.label)
+            row = Adw.ComboRow(title=safe_title)
             row.set_model(Gtk.StringList.new([lbl for _, lbl in prop.options]))
             cur = override_val if override_val is not None else str(prop.default_value)
             idx = next((i for i, (ov, _) in enumerate(prop.options) if ov == cur), 0)
@@ -489,7 +565,7 @@ class PreviewPane(Gtk.Box):
             return row
 
         if prop.prop_type == "color":
-            row = Adw.ActionRow(title=prop.label)
+            row = Adw.ActionRow(title=safe_title)
             color_btn = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog())
             color_btn.set_valign(Gtk.Align.CENTER)
             cur = override_val if override_val is not None else str(prop.default_value)
@@ -509,7 +585,7 @@ class PreviewPane(Gtk.Box):
             return row
 
         if prop.prop_type == "textinput":
-            row = Adw.EntryRow(title=prop.label)
+            row = Adw.EntryRow(title=safe_title)
             cur = override_val if override_val is not None else str(prop.default_value)
             row.set_text(cur)
 

@@ -3,8 +3,49 @@
 #include "UserSettingParser.h"
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
 
 using namespace WallpaperEngine::Data::Parsers;
+
+namespace {
+bool tryParseFloatVector (const std::string& str, float out[4], int& outCount) {
+    const char* p = str.c_str ();
+    int count = 0;
+
+    while (*p != '\0') {
+	while (*p != '\0' && std::isspace (static_cast<unsigned char> (*p)) != 0) {
+	    ++p;
+	}
+	if (*p == '\0') {
+	    break;
+	}
+	if (count >= 4) {
+	    return false;
+	}
+
+	char* end = nullptr;
+	const float v = std::strtof (p, &end);
+	if (end == p || !std::isfinite (v)) {
+	    return false;
+	}
+	if (*end != '\0' && std::isspace (static_cast<unsigned char> (*end)) == 0) {
+	    return false;
+	}
+
+	out[count++] = v;
+	p = end;
+    }
+
+    if (count == 0) {
+	return false;
+    }
+
+    outCount = count;
+    return true;
+}
+} // namespace
 
 DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Properties& properties, bool expectColor) {
     auto value = std::make_unique<DynamicValue> ();
@@ -45,29 +86,23 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
 	if (expectColor) {
 	    value->update (Builders::ColorBuilder::parse (valueIt), DynamicValue::UpdateSource::Initialization);
 	} else {
-	    std::string str = valueIt;
-	    int size = Builders::VectorBuilder::preparseSize (str);
+	    const std::string str = valueIt;
+	    float vec[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	    int count = 0;
 
-	    if (size == 1) {
-		// scalar? text value?
-		std::size_t parsed = 0;
-		try {
-		    float f = std::stof (str, &parsed);
-
-		    if (parsed == str.size ()) {
-			value->update (f, DynamicValue::UpdateSource::Initialization);
-		    } else {
-			value->update (str, DynamicValue::UpdateSource::Initialization);
-		    }
-		} catch (const std::exception&) {
-		    value->update (str, DynamicValue::UpdateSource::Initialization);
+	    if (tryParseFloatVector (str, vec, count)) {
+		if (count == 1) {
+		    value->update (vec[0], DynamicValue::UpdateSource::Initialization);
+		} else if (count == 2) {
+		    value->update (glm::vec2 (vec[0], vec[1]), DynamicValue::UpdateSource::Initialization);
+		} else if (count == 3) {
+		    value->update (glm::vec3 (vec[0], vec[1], vec[2]), DynamicValue::UpdateSource::Initialization);
+		} else {
+		    value->update (glm::vec4 (vec[0], vec[1], vec[2], vec[3]), DynamicValue::UpdateSource::Initialization);
 		}
-	    } else if (size == 2) {
-		value->update (static_cast<glm::vec2> (valueIt), DynamicValue::UpdateSource::Initialization);
-	    } else if (size == 3) {
-		value->update (static_cast<glm::vec3> (valueIt), DynamicValue::UpdateSource::Initialization);
 	    } else {
-		value->update (static_cast<glm::vec4> (valueIt), DynamicValue::UpdateSource::Initialization);
+		// Preserve arbitrary strings (including multi-word text like "Hello World") untouched.
+		value->update (str, DynamicValue::UpdateSource::Initialization);
 	    }
 	}
     } else if (valueIt.is_number_integer ()) {

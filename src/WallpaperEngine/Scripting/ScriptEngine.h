@@ -107,6 +107,12 @@ public:
     JSValue getOrCreateEffectObject (Data::Model::ImageEffect* effect);
 
     /**
+     * Removes any loaded script modules and cached JS layer wrappers belonging to `layer`
+     * before `layer` is destroyed (e.g. if object setup fails partway through).
+     */
+    void unregisterLayer (ScriptableObject* layer);
+
+    /**
      * Runs a frame tick in the javascript engine. Dispatches any pending events,
      * timeouts, intervals AND calls any init/applyUserProperties/update functions.
      */

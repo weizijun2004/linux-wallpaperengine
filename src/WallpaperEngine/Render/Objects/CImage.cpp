@@ -405,19 +405,28 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
 	this->m_sceneZ = origin.z;
     }
 
-    // register both FBOs into the scene
-    std::ostringstream nameA, nameB;
+    // Allocate ping-pong composite FBOs lazily: plain single-pass layers without effects,
+    // blending, passthrough, or downstream dependencies render straight to _rt_FullFrameBuffer.
+    const auto& debug = scene.getContext ().getApp ().getContext ().settings.render.debug;
+    const int selfId = this->getImage ().id;
+    bool referencedByDependency = false;
+    for (const auto& obj : scene.getScene ().objects) {
+	if (obj->id == selfId) {
+	    continue;
+	}
+	if (std::find (obj->dependencies.begin (), obj->dependencies.end (), selfId) != obj->dependencies.end ()) {
+	    referencedByDependency = true;
+	    break;
+	}
+    }
 
-    // TODO: determine when _rt_imageLayerComposite and _rt_imageLayerAlbedo is used
-    nameA << "_rt_imageLayerComposite_" << this->getImage ().id << "_a";
-    nameB << "_rt_imageLayerComposite_" << this->getImage ().id << "_b";
+    const bool needsPingPongFBOs = referencedByDependency || !this->m_image.effects.empty ()
+	|| this->m_image.colorBlendMode->value->getInt () > 0 || this->m_image.model->material->passes.size () > 1
+	|| this->m_image.model->passthrough || (debug.noSolidFinal && this->getImage ().model->solidlayer);
 
-    this->m_currentMainFBO = this->m_mainFBO = scene.create (
-	nameA.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }
-    );
-    this->m_currentSubFBO = this->m_subFBO = scene.create (
-	nameB.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }
-    );
+    if (needsPingPongFBOs) {
+	this->ensurePingPongFBOs ();
+    }
 
     // build a list of vertices, these might need some change later (or maybe invert the camera)
     GLfloat sceneSpacePosition[] = { this->m_pos.x, this->m_pos.y, this->m_sceneZ, this->m_pos.x, this->m_pos.w,
@@ -1301,6 +1310,11 @@ void CImage::setupPasses () {
 	return;
     }
 
+    // Lazily allocate ping-pong FBOs if multiple passes or non-final output are active
+    if (this->m_activePasses.size () > 1 || !this->shouldRenderFinalPass (true)) {
+	this->ensurePingPongFBOs ();
+    }
+
     // Move blending mode to the final active pass
     if (this->m_activePasses.size () > 1) {
 	this->m_activePasses.back ()->setBlendingMode (this->m_originalFirstBlendMode);
@@ -1373,6 +1387,26 @@ void CImage::setupPasses () {
 	    effectInput = nullptr;
 	}
     }
+}
+
+void CImage::ensurePingPongFBOs () {
+    if (this->m_mainFBO != nullptr && this->m_subFBO != nullptr) {
+	return;
+    }
+
+    std::ostringstream nameA, nameB;
+    nameA << "_rt_imageLayerComposite_" << this->getImage ().id << "_a";
+    nameB << "_rt_imageLayerComposite_" << this->getImage ().id << "_b";
+
+    const uint32_t flags = this->m_texture ? this->m_texture->getFlags () : TextureFlags_NoFlags;
+    this->m_currentMainFBO = this->m_mainFBO = this->getScene ().create (
+	nameA.str (), TextureFormat_ARGB8888, flags, 1, { this->m_size.x, this->m_size.y },
+	{ this->m_size.x, this->m_size.y }
+    );
+    this->m_currentSubFBO = this->m_subFBO = this->getScene ().create (
+	nameB.str (), TextureFormat_ARGB8888, flags, 1, { this->m_size.x, this->m_size.y },
+	{ this->m_size.x, this->m_size.y }
+    );
 }
 
 bool CImage::shouldRenderFinalPass (bool isLastPass) const {
@@ -1497,6 +1531,8 @@ void CImage::render () {
 
 	(*cur)->render ();
     }
+
+    glColorMask (true, true, true, true);
 
 #if !NDEBUG
     glPopDebugGroup ();

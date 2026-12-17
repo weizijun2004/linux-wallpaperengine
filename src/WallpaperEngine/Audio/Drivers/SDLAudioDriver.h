@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "WallpaperEngine/Audio/AudioStream.h"
@@ -39,7 +40,7 @@ public:
     /**
      * @return All the registered audio streams
      */
-    const std::map<int, SDLAudioBuffer*>& getStreams ();
+    [[nodiscard]] const std::map<int, std::unique_ptr<SDLAudioBuffer>>& getStreams () const;
 
     /** @inheritdoc */
     [[nodiscard]] AVSampleFormat getFormat () const override;
@@ -55,17 +56,17 @@ public:
     [[nodiscard]] SDL_mutex* getStreamMutex () const;
 
 private:
-    /** The mutex lock used to access the stream list mutex */
-    SDL_mutex* m_streamListMutex;
+    /** The mutex lock used to access the stream list */
+    SDL_mutex* m_streamListMutex = nullptr;
     /** The last streamID used */
     int m_lastStreamID = 0;
     /** The device's ID */
-    SDL_AudioDeviceID m_deviceID;
+    SDL_AudioDeviceID m_deviceID = 0;
     /** If the driver is initialized or not */
     bool m_initialized = false;
     /** The sound output configuration */
     SDL_AudioSpec m_audioSpec {};
-    /** All the playable steams */
-    std::map<int, SDLAudioBuffer*> m_streams {};
+    /** All the playable streams (RAII-owned) */
+    std::map<int, std::unique_ptr<SDLAudioBuffer>> m_streams {};
 };
 } // namespace WallpaperEngine::Audio::Drivers

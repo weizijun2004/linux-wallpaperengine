@@ -24,13 +24,11 @@
 
 #include <algorithm>
 #include <climits>
+#include <ctime>
 #include <numeric>
 #include <thread>
-#include <unistd.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
-
-#define FULLSCREEN_CHECK_WAIT_TIME 50000
 
 float g_Time;
 float g_TimeLast;
@@ -889,34 +887,127 @@ void WallpaperApplication::setup () {
 	sLog.exception ("Demo mode only supports one background");
     }
 
-    int width = this->m_renderContext->getWallpapers ().begin ()->second->getWidth ();
-    int height = this->m_renderContext->getWallpapers ().begin ()->second->getHeight ();
-    std::vector<uint8_t> pixels (width * height * 3);
-    bool initialized = false;
-    int frame = 0;
+    this->m_demoWidth = this->m_renderContext->getWallpapers ().begin ()->second->getWidth ();
+    this->m_demoHeight = this->m_renderContext->getWallpapers ().begin ()->second->getHeight ();
+    this->m_demoPixels.resize (static_cast<std::size_t> (this->m_demoWidth) * this->m_demoHeight * 3);
+    this->m_demoInitialized = false;
+    this->m_demoFrame = 0;
 #endif /* DEMOMODE */
 }
 
+int WallpaperApplication::computeWaitTimeoutMs () const {
+    if (this->m_videoDriver->closeRequested ()) {
+	return 0;
+    }
+
+    // On event-driven backends (Wayland), anythingFullscreen() is a pure in-memory check.
+    // Wake immediately if prepareEventWait() already dispatched a fullscreen state change.
+    if (this->m_videoDriver->isEventDriven ()) {
+	const bool fullscreenNow = this->m_fullScreenDetector->anythingFullscreen ();
+	if (fullscreenNow != this->m_isPaused) {
+	    return 0;
+	}
+    }
+
+    const auto now = EventLoop::Clock::now ();
+    int timeoutMs = -1;
+
+    auto capTimeout = [&timeoutMs] (int candidateMs) {
+	if (candidateMs < 0) {
+	    return;
+	}
+	if (timeoutMs < 0 || candidateMs < timeoutMs) {
+	    timeoutMs = candidateMs;
+	}
+    };
+
+    if (!this->m_isPaused) {
+	if (this->m_videoDriver->hasCatchupViewport ()) {
+	    return 0;
+	}
+
+	if (this->m_videoDriver->hasReadyViewport ()) {
+	    capTimeout (EventLoop::timeoutMsUntil (this->m_nextFrameDeadline, now));
+	} else {
+	    // All viewports are awaiting compositor frame callbacks or sleeping (DPMS/occluded).
+	    // EventLoop wakes immediately on Wayland fd or signalfd; cap idle sleep for periodic checks.
+	    capTimeout (1000);
+	}
+    } else if (this->m_videoDriver->isEventDriven ()) {
+	// Wayland fullscreen exit, hotplug, and termination signals wake poll() immediately via fd.
+	capTimeout (1000);
+    } else {
+	// X11 fullscreen state and GLFW Expose events are polled periodically while paused.
+	capTimeout (50);
+    }
+
+    for (const auto& [_, playlist] : this->m_activePlaylists) {
+	if (playlist.definition.settings.mode != "timer" || playlist.definition.items.size () <= 1) {
+	    continue;
+	}
+	if (this->m_isPaused && !playlist.definition.settings.updateOnPause) {
+	    continue;
+	}
+	capTimeout (EventLoop::timeoutMsUntil (playlist.nextSwitch, now));
+    }
+
+    return timeoutMs;
+}
+
 void WallpaperApplication::render () {
-    static time_t seconds;
-    static struct tm* timeinfo;
+    const int fps = std::max (1, this->m_context.settings.render.maximumFPS);
+    const auto frameInterval = std::chrono::duration_cast<EventLoop::Clock::duration> (
+	std::chrono::duration<double> (1.0 / static_cast<double> (fps))
+    );
 
-    if (this->m_isPaused) {
-	this->m_videoDriver->pollEventsWhilePaused ();
-	if (this->m_videoDriver->closeRequested ()) {
-	    sLog.out ("Stop requested by driver");
-	    this->m_context.state.general.keepRunning = false;
-	    return;
-	}
-	usleep (FULLSCREEN_CHECK_WAIT_TIME);
-	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
-	    return;
-	}
-	m_renderContext->setPause (false);
+    if (!this->m_loopInitialized) {
+	this->m_simClock.reset ();
+	this->m_nextFrameDeadline = EventLoop::Clock::now ();
+	this->m_loopInitialized = true;
+    }
 
-	// account for paused duration in playlist timers
-	const auto pausedNow = std::chrono::steady_clock::now ();
-	const auto pausedDuration = pausedNow - this->m_pauseStart;
+    // 1. Prepare OS file descriptor watches (draining any already-buffered Wayland events)
+    //    BEFORE computing the sleep timeout so viewport/fullscreen state is current.
+    this->m_pollWatches.clear ();
+    this->m_videoDriver->prepareEventWait (this->m_pollWatches);
+    this->m_fullScreenDetector->prepareEventWait (this->m_pollWatches);
+
+    const int timeoutMs = this->computeWaitTimeoutMs ();
+
+    // 2. Single unified kernel sleep across signalfd + display/detector fds + frame/playlist deadline.
+    const auto waitResult = this->m_eventLoop.wait (this->m_pollWatches, timeoutMs);
+
+    // 3. Always finalize prepared reads (wl_display_read_events or wl_display_cancel_read) and dispatch events.
+    this->m_videoDriver->processEvents ();
+    this->m_fullScreenDetector->processEvents ();
+
+    if (waitResult.signalReceived) {
+	sLog.out ("Stop requested by signal ", waitResult.signalNumber);
+	this->m_context.state.general.keepRunning = false;
+	return;
+    }
+
+    if (this->m_videoDriver->closeRequested ()) {
+	sLog.out ("Stop requested by driver");
+	this->m_context.state.general.keepRunning = false;
+	return;
+    }
+
+    // 4. Unified fullscreen pause/resume state machine.
+    const bool fullscreenNow = this->m_fullScreenDetector->anythingFullscreen ();
+    if (fullscreenNow && !this->m_isPaused) {
+	this->m_isPaused = true;
+	this->m_pauseStart = EventLoop::Clock::now ();
+	this->m_simClock.setPaused (true, this->m_pauseStart);
+	this->m_renderContext->setPause (true);
+    } else if (!fullscreenNow && this->m_isPaused) {
+	const auto resumeNow = EventLoop::Clock::now ();
+	const auto pausedDuration = resumeNow - this->m_pauseStart;
+
+	this->m_renderContext->setPause (false);
+	this->m_simClock.setPaused (false, resumeNow);
+	g_TimeLast = this->m_simClock.elapsedSeconds ();
+	g_Time = g_TimeLast;
 
 	for (auto& [_, playlist] : this->m_activePlaylists) {
 	    if (!playlist.definition.settings.updateOnPause) {
@@ -926,41 +1017,57 @@ void WallpaperApplication::render () {
 	}
 
 	this->m_isPaused = false;
-    } else {
-	// update g_Daytime
-	time (&seconds);
-	timeinfo = localtime (&seconds);
-	g_Daytime = static_cast<float> ((timeinfo->tm_hour * 60) + timeinfo->tm_min) / (24.0f * 60.0f);
+	this->m_nextFrameDeadline = resumeNow;
+    }
 
-	// keep track of the previous frame's time
-	g_TimeLast = g_Time;
-	// calculate the current time value
-	g_Time = m_videoDriver->getRenderTime ();
-	// update audio recorder
-	m_audioDriver->update ();
-	// update the media source
-	m_mediaSource->update ();
-	// update input information
-	m_videoDriver->getInputContext ().update ();
-	// process driver events
-	m_videoDriver->dispatchEventQueue ();
+    if (this->m_isPaused) {
+	this->m_videoDriver->presentIfNeededWhilePaused ();
+	this->updatePlaylists ();
+	return;
+    }
 
-	if (m_videoDriver->closeRequested ()) {
-	    sLog.out ("Stop requested by driver");
-	    this->m_context.state.general.keepRunning = false;
+    // 5. Render only when the frame deadline is due and at least one viewport is ready.
+    const auto frameNow = EventLoop::Clock::now ();
+    if (frameNow >= this->m_nextFrameDeadline && this->m_videoDriver->hasReadyViewport ()) {
+	const time_t nowSeconds = std::time (nullptr);
+	struct tm timeinfo {};
+	if (localtime_r (&nowSeconds, &timeinfo) != nullptr) {
+	    g_Daytime = static_cast<float> ((timeinfo.tm_hour * 60) + timeinfo.tm_min) / (24.0f * 60.0f);
+	}
+
+	// Advance monotonic, pause-aware simulation clock once per logical frame.
+	g_TimeLast = this->m_simClock.elapsedSeconds ();
+	this->m_simClock.tick (frameNow);
+	g_Time = this->m_simClock.elapsedSeconds ();
+
+	// Update subsystems once per logical frame.
+	this->m_audioDriver->update ();
+	this->m_mediaSource->update ();
+	this->m_videoDriver->getInputContext ().update ();
+
+	// Advance logical frame counter ONCE, then render all ready viewports in lockstep.
+	this->m_videoDriver->advanceFrameCounter ();
+	this->m_videoDriver->renderFrame ();
+
+	// Advance deadline without drift (and without burst catch-up after stalls/DPMS).
+	const auto renderDone = EventLoop::Clock::now ();
+	if (this->m_nextFrameDeadline + frameInterval <= renderDone) {
+	    this->m_nextFrameDeadline = renderDone + frameInterval;
+	} else {
+	    this->m_nextFrameDeadline += frameInterval;
 	}
 
 #if DEMOMODE
 	// wait for a full render cycle before actually starting
 	// this gives some extra time for video and web decoders to set themselves up
 	// because of size changes
-	if (m_videoDriver->getFrameCounter () > (uint32_t)this->m_context.settings.render.maximumFPS) {
-	    if (!initialized) {
-		width = this->m_renderContext->getWallpapers ().begin ()->second->getWidth ();
-		height = this->m_renderContext->getWallpapers ().begin ()->second->getHeight ();
-		pixels.reserve (width * height * 3);
-		init_encoder ("output.webm", width, height);
-		initialized = true;
+	if (m_videoDriver->getFrameCounter () > static_cast<uint32_t> (this->m_context.settings.render.maximumFPS)) {
+	    if (!this->m_demoInitialized) {
+		this->m_demoWidth = this->m_renderContext->getWallpapers ().begin ()->second->getWidth ();
+		this->m_demoHeight = this->m_renderContext->getWallpapers ().begin ()->second->getHeight ();
+		this->m_demoPixels.resize (static_cast<std::size_t> (this->m_demoWidth) * this->m_demoHeight * 3);
+		init_encoder ("output.webm", this->m_demoWidth, this->m_demoHeight);
+		this->m_demoInitialized = true;
 	    }
 
 	    glBindFramebuffer (
@@ -968,38 +1075,28 @@ void WallpaperApplication::render () {
 	    );
 
 	    glPixelStorei (GL_PACK_ALIGNMENT, 1);
-	    glReadPixels (0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data ());
-	    write_video_frame (pixels.data ());
-	    frame++;
+	    glReadPixels (0, 0, this->m_demoWidth, this->m_demoHeight, GL_RGB, GL_UNSIGNED_BYTE, this->m_demoPixels.data ());
+	    write_video_frame (this->m_demoPixels.data ());
+	    this->m_demoFrame++;
 
 	    // stop after the given framecount
-	    if (frame >= FRAME_COUNT) {
+	    if (this->m_demoFrame >= FRAME_COUNT) {
 		this->m_context.state.general.keepRunning = false;
 	    }
 	}
 #endif /* DEMOMODE */
-	// check for fullscreen windows and wait until there's none fullscreen
-	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
-	    this->m_isPaused = true;
-	    this->m_pauseStart = std::chrono::steady_clock::now ();
 
-	    m_renderContext->setPause (true);
-	    return;
+	if (this->m_context.settings.screenshot.take && !this->m_screenShotTaken
+	    && this->m_videoDriver->getFrameCounter () >= this->m_nextFrameScreenshot) {
+	    this->takeScreenshot (this->m_context.settings.screenshot.path);
+	    this->m_screenShotTaken = true;
 	}
+    } else if (this->m_videoDriver->hasCatchupViewport ()) {
+	// Present the already-simulated current frame on a viewport whose vblank or hotplug arrived late.
+	this->m_videoDriver->presentCatchupViewports ();
     }
 
     this->updatePlaylists ();
-
-    if (!this->m_context.settings.screenshot.take || this->m_screenShotTaken == true) {
-	return;
-    }
-
-    if (this->m_videoDriver->getFrameCounter () < this->m_nextFrameScreenshot) {
-	return;
-    }
-
-    this->takeScreenshot (this->m_context.settings.screenshot.path);
-    this->m_screenShotTaken = true;
 }
 
 void WallpaperApplication::cleanup () {
@@ -1011,7 +1108,12 @@ void WallpaperApplication::cleanup () {
 }
 
 void WallpaperApplication::show () {
+    this->m_eventLoop.initSignalFd ();
     setup ();
+    this->m_simClock.reset ();
+    this->m_nextFrameDeadline = EventLoop::Clock::now ();
+    this->m_loopInitialized = true;
+
     while (this->m_context.state.general.keepRunning) {
 	render ();
     }
@@ -1023,8 +1125,7 @@ void WallpaperApplication::update (Render::Drivers::Output::OutputViewport* view
     m_renderContext->render (viewport);
 }
 
-void WallpaperApplication::signal (int signal) {
-    sLog.out ("Stop requested by signal ", signal);
+void WallpaperApplication::signal (int) {
     this->m_context.state.general.keepRunning = false;
 }
 

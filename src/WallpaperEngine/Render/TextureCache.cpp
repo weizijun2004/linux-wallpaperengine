@@ -96,3 +96,13 @@ std::shared_ptr<const TextureProvider> TextureCache::resolve (const std::string&
 void TextureCache::store (const std::string& name, std::shared_ptr<const TextureProvider> texture) {
     this->m_textureCache.insert_or_assign (name, texture);
 }
+
+void TextureCache::pruneUnused () {
+    for (auto it = this->m_textureCache.begin (); it != this->m_textureCache.end ();) {
+	if (it->first != "$mediaThumbnail" && it->first != "$mediaPreviousThumbnail" && it->second.use_count () <= 1) {
+	    it = this->m_textureCache.erase (it);
+	} else {
+	    ++it;
+	}
+    }
+}

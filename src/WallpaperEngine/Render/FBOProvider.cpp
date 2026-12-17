@@ -1,5 +1,4 @@
 #include "FBOProvider.h"
-#include <gmpxx.h>
 
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Model;
@@ -17,11 +16,15 @@ std::shared_ptr<CFBO> FBOProvider::create (const FBO& base, uint32_t flags, cons
 
 std::shared_ptr<CFBO> FBOProvider::create (
     const std::string& name, TextureFormat format, uint32_t flags, float scale, glm::vec2 realSize,
-    glm::vec2 textureSize
+    glm::vec2 textureSize, bool withDepth
 ) {
     return this->m_fbos[name] = std::make_shared<CFBO> (
-	       name, TextureFormat_ARGB8888, flags, scale, realSize.x, realSize.y, textureSize.x, textureSize.y
+	       name, format, flags, scale, realSize.x, realSize.y, textureSize.x, textureSize.y, withDepth
 	   );
+}
+
+std::shared_ptr<CFBO> FBOProvider::registerFBO (const std::string& name, std::shared_ptr<CFBO> fbo) {
+    return this->m_fbos[name] = std::move (fbo);
 }
 
 std::shared_ptr<CFBO> FBOProvider::alias (const std::string& newName, const std::string& original) {

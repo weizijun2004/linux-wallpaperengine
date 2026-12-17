@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
 
 #include "ProjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
@@ -11,17 +14,19 @@
 
 using namespace WallpaperEngine::Data::Parsers;
 
-static int backgroundId = 0;
+static std::atomic<int> backgroundId { 0 };
 
 ProjectUniquePtr ProjectParser::parse (const JSON& data, AssetLocatorUniquePtr container) {
     const auto general = data.optional ("general");
     const auto workshopId = data.optional ("workshopid");
-    auto actualWorkshopId = std::to_string (--backgroundId);
+    std::string actualWorkshopId;
     auto type = data.require<std::string> ("type", "Project type missing");
 
     if (workshopId.has_value ()) {
-	if (workshopId->is_number ()) {
-	    actualWorkshopId = std::to_string (workshopId->get<int> ());
+	if (workshopId->is_number_unsigned ()) {
+	    actualWorkshopId = std::to_string (workshopId->get<uint64_t> ());
+	} else if (workshopId->is_number_integer ()) {
+	    actualWorkshopId = std::to_string (workshopId->get<int64_t> ());
 	} else if (workshopId->is_string ()) {
 	    actualWorkshopId = workshopId->get<std::string> ();
 	} else {
@@ -29,8 +34,12 @@ ProjectUniquePtr ProjectParser::parse (const JSON& data, AssetLocatorUniquePtr c
 	}
     }
 
-    // lowercase for consistency
-    std::ranges::transform (type, type.begin (), tolower);
+    if (actualWorkshopId.empty ()) {
+	actualWorkshopId = std::to_string (--backgroundId);
+    }
+
+    // lowercase for consistency (cast to unsigned char to avoid UB on non-ASCII bytes)
+    std::ranges::transform (type, type.begin (), [] (unsigned char c) { return static_cast<char> (std::tolower (c)); });
 
     auto result = std::make_unique<Project> (Project {
 	.title = data.require<std::string> ("title", "Project title missing"),

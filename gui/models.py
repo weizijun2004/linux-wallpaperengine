@@ -28,7 +28,10 @@ class MonitorInfo:
 
     @property
     def resolution_label(self) -> str:
-        return f"{self.width}×{self.height}"
+        base = f"{self.width}×{self.height}"
+        if abs(self.scale - 1.0) > 0.01:
+            return f"{base} @{self.scale:g}×"
+        return base
 
     @property
     def model_label(self) -> str:

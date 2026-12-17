@@ -4,13 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${XDG_SESSION_TYPE:-}" ]]; then
-    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${NIRI_SOCKET:-}" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" || -n "${SWAYSOCK:-}" ]]; then
         export XDG_SESSION_TYPE="wayland"
-    else
-        export XDG_SESSION_TYPE="x11"
     fi
 fi
-export GDK_DEBUG="${GDK_DEBUG:-no-portals}"
 export __GL_THREADED_OPTIMIZATIONS="${__GL_THREADED_OPTIMIZATIONS:-0}"
 
 exec python3 "${SCRIPT_DIR}/gui/cli.py" "$@"

@@ -43,6 +43,8 @@ namespace Output {
 	int scale = 1;
 	bool initialized = false;
 	bool rendering = false;
+	bool frameReady = false;
+	uint32_t lastPresentedFrame = 0;
 
 	wl_egl_window* eglWindow = nullptr;
 	EGLSurface eglSurface = nullptr;

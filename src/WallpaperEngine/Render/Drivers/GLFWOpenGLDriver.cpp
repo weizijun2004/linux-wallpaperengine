@@ -1,17 +1,13 @@
 #include "GLFWOpenGLDriver.h"
 #include "VideoFactories.h"
+#include "WallpaperEngine/Debugging/CallStack.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/Drivers/Output/GLFWWindowOutput.h"
 #ifdef ENABLE_X11
 #include "WallpaperEngine/Render/Drivers/Output/X11Output.h"
-#endif
-
 #define GLFW_EXPOSE_NATIVE_X11
-#include "WallpaperEngine/Debugging/CallStack.h"
-
 #include <GLFW/glfw3native.h>
-
-#include <unistd.h>
+#endif
 
 using namespace WallpaperEngine::Render::Drivers;
 
@@ -126,12 +122,9 @@ glm::ivec2 GLFWOpenGLDriver::getFramebufferSize () const {
     return size;
 }
 
-uint32_t GLFWOpenGLDriver::getFrameCounter () const { return this->m_frameCounter; }
+void GLFWOpenGLDriver::processEvents () { glfwPollEvents (); }
 
-void GLFWOpenGLDriver::dispatchEventQueue () {
-    static float startTime, endTime, minimumTime = 1.0f / this->m_context.settings.render.maximumFPS;
-    // get the start time of the frame
-    startTime = this->getRenderTime ();
+void GLFWOpenGLDriver::presentAllViewports () {
     // clear the screen
     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -139,7 +132,7 @@ void GLFWOpenGLDriver::dispatchEventQueue () {
 	this->getApp ().update (viewport);
     }
 
-    // read the full texture into the image
+    // read the full texture into the image (X11 root mode)
     if (this->m_output->haveImageBuffer ()) {
 	// 4.5 supports glReadnPixels, anything older doesn't...
 	if (GLEW_VERSION_4_5) {
@@ -155,59 +148,44 @@ void GLFWOpenGLDriver::dispatchEventQueue () {
 	    );
 	}
 
-	GLenum error = glGetError ();
-
-	if (error != GL_NO_ERROR) {
+	if (const GLenum error = glGetError (); error != GL_NO_ERROR) {
 	    sLog.exception ("OpenGL error when reading texture ", error);
 	}
     }
 
-    // TODO: FRAMETIME CONTROL SHOULD GO BACK TO THE CWALLPAPAERAPPLICATION ONCE ACTUAL PARTICLES ARE IMPLEMENTED
-    // TODO: AS THOSE, MORE THAN LIKELY, WILL REQUIRE OF A DIFFERENT PROCESSING RATE
     // update the output with the given image
     this->m_output->updateRender ();
     this->m_needsRefresh = false;
-    // do buffer swapping first
     glfwSwapBuffers (this->m_window);
-    // poll for events
-    glfwPollEvents ();
-    // increase frame counter
-    this->m_frameCounter++;
-    // get the end time of the frame
-    endTime = this->getRenderTime ();
-
-    // ensure the frame time is correct to not overrun FPS
-    if ((endTime - startTime) < minimumTime) {
-	usleep ((minimumTime - (endTime - startTime)) * CLOCKS_PER_SEC);
-    }
 }
 
-void GLFWOpenGLDriver::pollEventsWhilePaused () {
-    glfwPollEvents ();
+void GLFWOpenGLDriver::renderFrame () { this->presentAllViewports (); }
 
-    if (!this->m_needsRefresh || this->m_frameCounter == 0 || this->m_output == nullptr) {
+void GLFWOpenGLDriver::presentIfNeededWhilePaused () {
+    if (!this->m_needsRefresh || this->getFrameCounter () == 0 || this->m_output == nullptr) {
 	return;
     }
 
-    this->m_needsRefresh = false;
-
     // Re-blit the last rendered scene FBO without advancing the frame counter or re-simulating the scene.
-    // This ensures compositor unredirect -> re-redirect (Expose) never leaves a black or ghosted desktop window.
-    const uint32_t savedFrameCounter = this->m_frameCounter;
-    this->m_frameCounter = savedFrameCounter - 1;
-
-    glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    for (const auto& [screen, viewport] : this->m_output->getViewports ()) {
-	this->getApp ().update (viewport);
-    }
-    this->m_output->updateRender ();
-    glfwSwapBuffers (this->m_window);
-
-    this->m_frameCounter = savedFrameCounter;
+    // Because m_frameCounter did not advance while paused, CWallpaper::render() sees currentFrame == m_lastRenderedFrame.
+    this->presentAllViewports ();
 }
 
 void* GLFWOpenGLDriver::getProcAddress (const char* name) const {
     return reinterpret_cast<void*> (glfwGetProcAddress (name));
+}
+
+void* GLFWOpenGLDriver::getX11Display () const {
+#ifdef ENABLE_X11
+#ifdef GLFW_PLATFORM_X11
+    if (glfwGetPlatform () != GLFW_PLATFORM_X11) {
+	return nullptr;
+    }
+#endif
+    return glfwGetX11Display ();
+#else
+    return nullptr;
+#endif
 }
 
 GLFWwindow* GLFWOpenGLDriver::getWindow () const { return this->m_window; }

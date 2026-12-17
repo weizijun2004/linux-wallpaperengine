@@ -5,6 +5,7 @@
 #include <regex>
 #include <stack>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "GLSLContext.h"
@@ -629,7 +630,7 @@ void ShaderUnit::parseParameterConfiguration (
     }
 
     if (constant == this->m_constants.end () && !defvalue.has_value ()) {
-	if (type != "sampler2D") {
+	if (type != "sampler2D" && type != "sampler2DComparison") {
 	    sLog.exception ("Cannot parse parameter data for ", name, " in shader ", this->m_file);
 	}
     }
@@ -637,76 +638,126 @@ void ShaderUnit::parseParameterConfiguration (
     Variables::ShaderVariable* parameter = nullptr;
 
     if (type == "vec4") {
-	parameter
-	    = new Variables::ShaderVariableVector4 (VectorBuilder::parse<glm::vec4> (defvalue->get<std::string> ()));
+	parameter = new Variables::ShaderVariableVector4 (
+	    defvalue.has_value ()
+		? static_cast<const WallpaperEngine::Data::JSON::JsonExtensions&> (*defvalue).get<glm::vec4> ()
+		: glm::vec4 (0.0f)
+	);
     } else if (type == "vec3") {
-	parameter = new Variables::ShaderVariableVector3 (VectorBuilder::parse<glm::vec3> (*defvalue));
+	parameter = new Variables::ShaderVariableVector3 (
+	    defvalue.has_value ()
+		? static_cast<const WallpaperEngine::Data::JSON::JsonExtensions&> (*defvalue).get<glm::vec3> ()
+		: glm::vec3 (0.0f)
+	);
     } else if (type == "vec2") {
-	parameter = new Variables::ShaderVariableVector2 (VectorBuilder::parse<glm::vec2> (*defvalue));
+	parameter = new Variables::ShaderVariableVector2 (
+	    defvalue.has_value ()
+		? static_cast<const WallpaperEngine::Data::JSON::JsonExtensions&> (*defvalue).get<glm::vec2> ()
+		: glm::vec2 (0.0f)
+	);
     } else if (type == "float") {
-	if (defvalue->is_string ()) {
-	    parameter = new Variables::ShaderVariableFloat (std::stoi (defvalue->get<std::string> ()));
-	} else {
-	    parameter = new Variables::ShaderVariableFloat (defvalue->get<float> ());
+	float val = 0.0f;
+	if (defvalue.has_value ()) {
+	    if (defvalue->is_string ()) {
+		val = std::stof (defvalue->get<std::string> ());
+	    } else {
+		val = defvalue->get<float> ();
+	    }
 	}
+	parameter = new Variables::ShaderVariableFloat (val);
     } else if (type == "int") {
-	if (defvalue->is_string ()) {
-	    parameter = new Variables::ShaderVariableInteger (std::stoi (defvalue->get<std::string> ()));
-	} else {
-	    parameter = new Variables::ShaderVariableInteger (defvalue->get<int> ());
+	int val = 0;
+	if (defvalue.has_value ()) {
+	    if (defvalue->is_string ()) {
+		val = std::stoi (defvalue->get<std::string> ());
+	    } else {
+		val = defvalue->get<int> ();
+	    }
 	}
+	parameter = new Variables::ShaderVariableInteger (val);
     } else if (type == "sampler2D" || type == "sampler2DComparison") {
 	// samplers can have special requirements, check what sampler we're working with and create definitions
 	// if needed
 	const auto textureName = data.find ("default");
-	// TODO: CREATE TEXTURE WITH THE GIVEN COLOR
-	// extract the texture number from the name
-	const char value = name.at (std::string ("g_Texture").length ());
+	constexpr std::string_view prefix = "g_Texture";
+	if (!name.starts_with (prefix) || name.size () <= prefix.size ()) {
+	    sLog.error ("Unexpected sampler name ", name, " in shader ", this->m_file);
+	    return;
+	}
+
+	int index = -1;
+	try {
+	    index = std::stoi (name.substr (prefix.size ()));
+	} catch (const std::exception&) {
+	    sLog.error ("Cannot parse sampler index from ", name, " in shader ", this->m_file);
+	    return;
+	}
+
+	if (index < 0) {
+	    return;
+	}
+
 	const auto requireany = data.find ("requireany");
 	const auto require = data.find ("require");
-	// now convert it to integer
-	// TODO: BETTER CONVERSION HERE
-	size_t index = value - '0';
-	// TODO: SUPPORT USER TEXTURES!!
 
 	if (combo != data.end ()) {
-	    // TODO: CLEANUP HOW THIS IS DETERMINED FIRST
 	    // if the texture exists (and is not null), add to the combo
 	    const auto textureSlotUsed
 		= this->m_passTextures.contains (index) || this->m_overrideTextures.contains (index);
 	    bool isRequired = false;
 	    int comboValue = 1;
 
-	    if (textureSlotUsed) {
-		// nothing extra to do, the texture exists, the combo must be set
-		// these tend to not have default value
-		isRequired = true;
-	    } else if (require != data.end ()) {
-		// this is required based on certain conditions
-		if (requireany != data.end () && requireany->get<bool> ()) {
-		    // any of the values set are valid, check for them
-		    for (const auto& item : require->items ()) {
-			const std::string& macro = item.key ();
-			const auto it = this->m_combos.find (macro);
+	    auto tryParseExpected = [] (const JSON& val, int& out) -> bool {
+		if (val.is_number_integer ()) {
+		    out = val.get<int> ();
+		    return true;
+		}
+		if (val.is_boolean ()) {
+		    out = val.get<bool> () ? 1 : 0;
+		    return true;
+		}
+		if (val.is_string ()) {
+		    try {
+			out = std::stoi (val.get<std::string> ());
+			return true;
+		    } catch (const std::exception&) {
+			return false;
+		    }
+		}
+		return false;
+	    };
 
-			// if any of the values matched, this option is required
-			if (it == this->m_combos.end () || this->m_overrideCombos.contains (macro)
-			    || it->second != item.value ()) {
+	    auto comboMatches = [this] (const std::string& macro, const int expected) -> bool {
+		if (const auto ovIt = this->m_overrideCombos.find (macro); ovIt != this->m_overrideCombos.end ()) {
+		    return ovIt->second == expected;
+		}
+		if (const auto it = this->m_combos.find (macro); it != this->m_combos.end ()) {
+		    return it->second == expected;
+		}
+		return false;
+	    };
+
+	    if (textureSlotUsed) {
+		// the texture exists, so the combo must be set
+		isRequired = true;
+	    } else if (require != data.end () && require->is_object () && !require->empty ()) {
+		// this is required based on certain combo conditions
+		if (requireany != data.end () && requireany->is_boolean () && requireany->get<bool> ()) {
+		    // any matching macro makes this option required
+		    isRequired = false;
+		    for (const auto& item : require->items ()) {
+			int expected = 0;
+			if (tryParseExpected (item.value (), expected) && comboMatches (item.key (), expected)) {
 			    isRequired = true;
 			    break;
 			}
 		    }
 		} else {
+		    // all macros must match for this option to be required
 		    isRequired = true;
-
-		    // all values must match for it to be required
 		    for (const auto& item : require->items ()) {
-			const std::string& macro = item.key ();
-			const auto it = this->m_combos.find (macro);
-
-			// these can not exist and that'd be fine, we just care about the values
-			if ((it != this->m_combos.end () || this->m_overrideCombos.contains (macro))
-			    && it->second == item.value ()) {
+			int expected = 0;
+			if (!tryParseExpected (item.value (), expected) || !comboMatches (item.key (), expected)) {
 			    isRequired = false;
 			    break;
 			}
@@ -718,14 +769,11 @@ void ShaderUnit::parseParameterConfiguration (
 		if (!defvalue.has_value ()) {
 		    isRequired = false;
 		} else {
-		    // is the combo registered already?
-		    // if not, add it with the default value
 		    // there's already a combo providing this value, so it doesn't need to be added
 		    if (this->m_combos.contains (*combo) || this->m_overrideCombos.contains (*combo)) {
 			isRequired = false;
-			// otherwise a default value must be used
 		    } else if (defvalue->is_string ()) {
-			comboValue = std::stoi (defvalue->get<std::string> ().c_str ());
+			comboValue = std::stoi (defvalue->get<std::string> ());
 		    } else if (defvalue->is_number ()) {
 			comboValue = *defvalue;
 		    } else {
@@ -745,7 +793,7 @@ void ShaderUnit::parseParameterConfiguration (
 	    }
 	}
 
-	if (textureName != data.end ()) {
+	if (textureName != data.end () && textureName->is_string ()) {
 	    this->m_defaultTextures.emplace (index, *textureName);
 	}
 
@@ -761,7 +809,16 @@ void ShaderUnit::parseParameterConfiguration (
 	parameter->setName (name);
 
 	this->m_parameters.push_back (parameter);
+    } else {
+	delete parameter;
     }
+}
+
+ShaderUnit::~ShaderUnit () {
+    for (auto* parameter : this->m_parameters) {
+	delete parameter;
+    }
+    this->m_parameters.clear ();
 }
 
 const ComboMap& ShaderUnit::getCombos () const { return this->m_combos; }

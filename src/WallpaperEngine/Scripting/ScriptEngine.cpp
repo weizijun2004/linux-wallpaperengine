@@ -838,6 +838,37 @@ void ScriptEngine::queueEffectScript (
     this->queueModuleInternal (key, currentValue, &layer, effectObj);
 }
 
+void ScriptEngine::unregisterLayer (ScriptableObject* layer) {
+    if (layer == nullptr || !this->m_context) {
+	return;
+    }
+
+    for (auto it = this->m_scriptModules.begin (); it != this->m_scriptModules.end ();) {
+	if (*it && (*it)->layer == layer) {
+	    if (this->m_runningModule == it->get ()) {
+		this->m_runningModule = nullptr;
+	    }
+	    JS_FreeValue (this->m_context, (*it)->module);
+	    JS_FreeValue (this->m_context, (*it)->thisObject);
+	    it = this->m_scriptModules.erase (it);
+	} else {
+	    ++it;
+	}
+    }
+
+    JS_SetPropertyStr (this->m_context, this->m_globalThis, "thisLayer", JS_UNDEFINED);
+    JS_SetPropertyStr (this->m_context, this->m_globalThis, "thisObject", JS_UNDEFINED);
+
+    if (const auto it = this->m_layerObjects.find (layer); it != this->m_layerObjects.end ()) {
+	JS_FreeValue (this->m_context, it->second);
+	this->m_layerObjects.erase (it);
+    }
+
+    if (this->m_runtime) {
+	JS_RunGC (this->m_runtime);
+    }
+}
+
 void ScriptEngine::tick () {
     // Advance audio buffers & pending timers/intervals first
     this->m_engineObject->tick ();

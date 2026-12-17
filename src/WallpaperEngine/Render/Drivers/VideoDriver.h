@@ -1,11 +1,14 @@
 #pragma once
 
+#include "WallpaperEngine/Application/EventLoop.h"
 #include "WallpaperEngine/Input/InputContext.h"
 #include "WallpaperEngine/Input/MouseInput.h"
 #include "WallpaperEngine/Render/Drivers/Output/Output.h"
+#include <cstdint>
 #include <glm/vec2.hpp>
 #include <glm/vec4.hpp>
 #include <string>
+#include <vector>
 
 namespace WallpaperEngine::Application {
 class WallpaperApplication;
@@ -13,7 +16,6 @@ class WallpaperApplication;
 
 namespace WallpaperEngine::Input {
 class InputContext;
-class CWaylandMouseInput;
 }
 
 namespace WallpaperEngine::Render::Drivers {
@@ -59,22 +61,59 @@ public:
      */
     [[nodiscard]] virtual glm::ivec2 getFramebufferSize () const = 0;
     /**
-     * @return The number of rendered frames since the start of the driver
+     * @return The number of rendered logical frames since the start of the driver
      */
-    [[nodiscard]] virtual uint32_t getFrameCounter () const = 0;
+    [[nodiscard]] virtual uint32_t getFrameCounter () const;
+    /**
+     * Advances the logical frame counter once per application render tick.
+     */
+    void advanceFrameCounter ();
     /**
      * @param name
      * @return GetProcAddress for this video driver
      */
     [[nodiscard]] virtual void* getProcAddress (const char* name) const = 0;
     /**
-     * Process events on the driver and renders a frame
+     * @return Native Wayland wl_display* if running on Wayland, otherwise nullptr (used for MPV hwdec interop)
      */
-    virtual void dispatchEventQueue () = 0;
+    [[nodiscard]] virtual void* getWaylandDisplay () const { return nullptr; }
     /**
-     * Process pending OS/window events while paused and re-present the last frame if exposed
+     * @return Native X11 Display* if running on X11, otherwise nullptr (used for MPV hwdec interop)
      */
-    virtual void pollEventsWhilePaused () { }
+    [[nodiscard]] virtual void* getX11Display () const { return nullptr; }
+    /**
+     * @return True when OS/display/fullscreen events wake EventLoop::wait() via file descriptors
+     */
+    [[nodiscard]] virtual bool isEventDriven () const { return false; }
+    /**
+     * Registers non-blocking poll() watches before EventLoop::wait().
+     */
+    virtual void prepareEventWait (std::vector<Application::EventLoop::Watch>&) { }
+    /**
+     * Finalizes any prepared wait and dispatches pending OS/display events without rendering or sleeping.
+     */
+    virtual void processEvents () = 0;
+    /**
+     * @return True if at least one active viewport is ready to receive a newly rendered frame
+     */
+    [[nodiscard]] virtual bool hasReadyViewport () const { return true; }
+    /**
+     * @return True if an active viewport became ready after the latest logical frame was simulated
+     *         and still needs to present that frame (e.g. staggered multi-monitor vblanks or hotplug).
+     */
+    [[nodiscard]] virtual bool hasCatchupViewport () const { return false; }
+    /**
+     * Renders and presents the current frame onto all ready viewports without sleeping.
+     */
+    virtual void renderFrame () = 0;
+    /**
+     * Presents the already-simulated current frame to any viewports that became ready after renderFrame().
+     */
+    virtual void presentCatchupViewports () { }
+    /**
+     * Re-presents the last rendered frame while paused if the windowing system requires a repaint (e.g. X11 Expose).
+     */
+    virtual void presentIfNeededWhilePaused () { }
     /**
      * @return The app that owns this driver
      */
@@ -89,5 +128,6 @@ private:
     /** App that owns this driver */
     WallpaperApplication& m_app;
     Input::InputContext m_inputContext;
+    uint32_t m_frameCounter = 0;
 };
 } // namespace WallpaperEngine::Render::Drivers

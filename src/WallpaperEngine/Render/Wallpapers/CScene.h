@@ -33,6 +33,7 @@ public:
 
     [[nodiscard]] int getWidth () const override;
     [[nodiscard]] int getHeight () const override;
+    void setPause (bool newState) override;
 
     // Time accessors used by dynamic text layers (CText + ScriptEngine).
     // Read from the application-wide g_Time/g_TimeLast globals that other
@@ -58,9 +59,9 @@ protected:
     friend class CWallpaper;
 
 private:
-    Render::CObject* createObject (const Object& object);
+    Render::CObject* createObject (const Object& object, std::set<int>& visiting);
     Render::CObject* dispatchObjectType (const Object& object);
-    void addObjectToRenderOrder (const Object& object);
+    void addObjectToRenderOrder (const Object& object, std::set<int>& visiting);
 
     std::unique_ptr<Scripting::ScriptEngine> m_scriptEngine;
     std::unique_ptr<Camera> m_camera;
