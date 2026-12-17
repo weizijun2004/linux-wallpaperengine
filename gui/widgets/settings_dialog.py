@@ -11,8 +11,9 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Adw, Gdk, Gio, Gtk
 
-from config import get_restore_command
+from config import get_autostart_snippet
 from models import GlobalSettings
+from monitors import is_wayland_session
 from scanner import count_wallpapers_in_dir
 
 
@@ -85,32 +86,28 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         # Page 2: Rendering & Behavior
         behav_page = Adw.PreferencesPage(title="引擎與外觀", icon_name="emblem-system-symbolic")
+        wayland_active = is_wayland_session()
 
+        # General rendering & interaction options (both Wayland & X11)
         render_group = Adw.PreferencesGroup(
-            title="X11 渲染與互動",
+            title="通用渲染與互動",
             description="修改後將於下次套用桌布時生效",
         )
 
-        x11_row = Adw.ComboRow(
-            title="X11 背景模式",
-            subtitle="desktop 為 GPU 加速視窗（推薦），root 為傳統 Pixmap",
+        hwdec_values = ["auto", "nvdec-copy", "no"]
+        hwdec_labels = ["auto（自動偵測）", "nvdec-copy（NVIDIA 硬體解碼）", "no（軟體解碼）"]
+        hwdec_row = Adw.ComboRow(
+            title="影片硬體解碼 (--hwdec)",
+            subtitle="控制 Video 桌布的 libmpv 硬體解碼模式",
         )
-        x11_row.set_model(Gtk.StringList.new(["desktop", "root"]))
-        x11_row.set_selected(0 if settings.x11_mode == "desktop" else 1)
-        x11_row.connect(
+        hwdec_row.set_model(Gtk.StringList.new(hwdec_labels))
+        hwdec_row.set_selected(hwdec_values.index(settings.hwdec) if settings.hwdec in hwdec_values else 0)
+        hwdec_row.connect(
             "notify::selected",
-            lambda r, *_: self._set_attr(
-                "x11_mode", "desktop" if r.get_selected() == 0 else "root", rescan=False
-            ),
+            lambda r, *_: self._set_attr("hwdec", hwdec_values[r.get_selected()], rescan=False),
         )
-        render_group.add(x11_row)
+        render_group.add(hwdec_row)
 
-        self._add_switch(
-            render_group,
-            "滑鼠點擊穿透 (--mouse-passthrough)",
-            "即使游標在一般視窗上，點擊也能傳遞給互動式桌布",
-            "mouse_passthrough",
-        )
         self._add_switch(
             render_group,
             "停用滑鼠互動 (--disable-mouse)",
@@ -123,7 +120,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             "鎖定鏡頭視差位移",
             "disable_parallax",
         )
-        self._add_switch(
+        no_fs_row = self._add_switch(
             render_group,
             "全螢幕時不暫停 (--no-fullscreen-pause)",
             "有全螢幕視窗時仍維持桌布渲染",
@@ -143,21 +140,108 @@ class SettingsDialog(Adw.PreferencesDialog):
         )
         behav_page.add(render_group)
 
+        # Wayland-specific options (wlr-layer-shell / wlroots / Niri / Sway / Hyprland)
+        wayland_group = Adw.PreferencesGroup(
+            title="Wayland 選項（wlr-layer-shell）",
+            description="目前為 Wayland 工作階段，下列選項生效中"
+            if wayland_active
+            else "僅在 Wayland 工作階段套用（支援 Sway / Hyprland / Niri / wlroots）",
+        )
+
+        layer_values = ["background", "bottom", "top", "overlay"]
+        layer_labels = [
+            "background（標準桌布底層，推薦）",
+            "bottom（位於背景層之上）",
+            "top（置頂圖層）",
+            "overlay（覆蓋層）",
+        ]
+        layer_row = Adw.ComboRow(
+            title="Layer-Shell 圖層 (--layer)",
+            subtitle="background 為標準桌布層（亦適用 Niri place-within-backdrop）",
+        )
+        layer_row.set_model(Gtk.StringList.new(layer_labels))
+        layer_row.set_selected(
+            layer_values.index(settings.wayland_layer) if settings.wayland_layer in layer_values else 0
+        )
+        layer_row.connect(
+            "notify::selected",
+            lambda r, *_: self._set_attr("wayland_layer", layer_values[r.get_selected()], rescan=False),
+        )
+        wayland_group.add(layer_row)
+
+        wl_active_row = self._add_switch(
+            wayland_group,
+            "僅在作用中全螢幕視窗時暫停 (--fullscreen-pause-only-active)",
+            "非聚焦的全螢幕視窗不觸發暫停",
+            "wayland_fullscreen_pause_only_active",
+        )
+        wl_active_row.set_sensitive(not settings.no_fullscreen_pause)
+
+        wl_ignore_row = Adw.EntryRow(title="忽略全螢幕暫停的 App ID (--fullscreen-pause-ignore-appid)")
+        wl_ignore_row.set_text(", ".join(settings.wayland_fullscreen_pause_ignore_appids))
+        wl_ignore_row.set_tooltip_text("以逗號分隔多個 app_id 關鍵字（例如 noctalia, waybar）")
+        wl_ignore_row.set_sensitive(not settings.no_fullscreen_pause)
+
+        def _on_ignore_appids_changed(row: Adw.EntryRow) -> None:
+            items = [part.strip() for part in row.get_text().split(",") if part.strip()]
+            self._set_attr("wayland_fullscreen_pause_ignore_appids", items, rescan=False)
+
+        wl_ignore_row.connect("changed", _on_ignore_appids_changed)
+        wayland_group.add(wl_ignore_row)
+
+        def _sync_wl_pause_sensitivity(sw: Adw.SwitchRow, _pspec: object) -> None:
+            enabled = not sw.get_active()
+            wl_active_row.set_sensitive(enabled)
+            wl_ignore_row.set_sensitive(enabled)
+
+        no_fs_row.connect("notify::active", _sync_wl_pause_sensitivity)
+        behav_page.add(wayland_group)
+
+        # X11-specific options
+        x11_group = Adw.PreferencesGroup(
+            title="X11 選項",
+            description="目前為 X11 工作階段，下列選項生效中"
+            if not wayland_active
+            else "僅在 X11 工作階段套用",
+        )
+
+        x11_row = Adw.ComboRow(
+            title="X11 背景模式 (--x11-mode)",
+            subtitle="desktop 為 GPU 加速視窗（推薦），root 為傳統 Pixmap",
+        )
+        x11_row.set_model(Gtk.StringList.new(["desktop", "root"]))
+        x11_row.set_selected(0 if settings.x11_mode == "desktop" else 1)
+        x11_row.connect(
+            "notify::selected",
+            lambda r, *_: self._set_attr(
+                "x11_mode", "desktop" if r.get_selected() == 0 else "root", rescan=False
+            ),
+        )
+        x11_group.add(x11_row)
+
+        self._add_switch(
+            x11_group,
+            "滑鼠點擊穿透 (--mouse-passthrough)",
+            "即使游標在一般視窗上，點擊也能傳遞給互動式桌布",
+            "mouse_passthrough",
+        )
+        behav_page.add(x11_group)
+
         app_group = Adw.PreferencesGroup(
             title="應用程式行為",
             description="關閉本視窗後桌布會持續在背景執行；需要停止時請使用上方「全部停止」或指令 --stop",
         )
 
-        restore_cmd = get_restore_command()
+        comp_label, autostart_cmd = get_autostart_snippet()
         autostart_row = Adw.ActionRow(
-            title="開機自動還原指令（類似 nitrogen --restore）",
-            subtitle=f"exec --no-startup-id {restore_cmd}",
+            title=f"開機自動還原指令（{comp_label}）",
+            subtitle=autostart_cmd,
         )
         copy_restore_btn = Gtk.Button(label="複製")
         copy_restore_btn.set_valign(Gtk.Align.CENTER)
         copy_restore_btn.connect(
             "clicked",
-            lambda _b, cmd=f"exec --no-startup-id {restore_cmd}": Gdk.Display.get_default()
+            lambda _b, cmd=autostart_cmd: Gdk.Display.get_default()
             .get_clipboard()
             .set(cmd),
         )
@@ -177,11 +261,12 @@ class SettingsDialog(Adw.PreferencesDialog):
         behav_page.add(app_group)
         self.add(behav_page)
 
-    def _add_switch(self, group: Adw.PreferencesGroup, title: str, subtitle: str, attr: str) -> None:
+    def _add_switch(self, group: Adw.PreferencesGroup, title: str, subtitle: str, attr: str) -> Adw.SwitchRow:
         row = Adw.SwitchRow(title=title, subtitle=subtitle)
         row.set_active(bool(getattr(self._settings, attr)))
         row.connect("notify::active", lambda r, *_: self._set_attr(attr, r.get_active(), rescan=False))
         group.add(row)
+        return row
 
     def _set_attr(self, attr: str, value: object, rescan: bool) -> None:
         setattr(self._settings, attr, value)

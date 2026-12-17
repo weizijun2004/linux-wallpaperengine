@@ -13,6 +13,10 @@ class MonitorInfo:
     y: int = 0
     primary: bool = False
     rotation: str = "normal"  # normal, left, right, inverted
+    make: str = ""
+    model: str = ""
+    serial: str = ""
+    scale: float = 1.0
 
     @property
     def is_portrait(self) -> bool:
@@ -25,6 +29,28 @@ class MonitorInfo:
     @property
     def resolution_label(self) -> str:
         return f"{self.width}×{self.height}"
+
+    @property
+    def model_label(self) -> str:
+        make = self.make.strip()
+        model = self.model.strip()
+        if make.lower() == "unknown":
+            make = ""
+        if model.lower() == "unknown":
+            model = ""
+        if make and model and model.lower().startswith(make.lower()):
+            return model
+        parts = [p for p in (make, model) if p]
+        return " ".join(parts)
+
+    @property
+    def hardware_id(self) -> str:
+        parts = [
+            p.strip()
+            for p in (self.make, self.model, self.serial)
+            if p and p.strip() and p.strip().lower() != "unknown"
+        ]
+        return " | ".join(parts)
 
 
 @dataclass
@@ -185,6 +211,11 @@ class MonitorAssignment:
     fps: int = 30
     # Nested map: wallpaper_path -> {prop_key: string_override_value}
     property_overrides: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Optional EDID/hardware metadata and cross-session connector aliases (e.g. HDMI-1 <-> HDMI-A-2)
+    monitor_make: str = ""
+    monitor_model: str = ""
+    monitor_serial: str = ""
+    monitor_aliases: list[str] = field(default_factory=list)
 
     def get_overrides_for(self, wp_path: str) -> dict[str, str]:
         return self.property_overrides.get(wp_path, {})
@@ -202,6 +233,10 @@ class GlobalSettings:
     assets_dir: str = ""
     binary_path: str = ""
     x11_mode: str = "desktop"  # desktop, root
+    wayland_layer: str = "background"  # background, bottom, top, overlay
+    wayland_fullscreen_pause_only_active: bool = False
+    wayland_fullscreen_pause_ignore_appids: list[str] = field(default_factory=list)
+    hwdec: str = "auto"  # auto, nvdec-copy, no
     mouse_passthrough: bool = False
     disable_mouse: bool = False
     disable_parallax: bool = False

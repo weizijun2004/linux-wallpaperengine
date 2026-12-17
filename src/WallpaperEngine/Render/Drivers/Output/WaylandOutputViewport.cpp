@@ -1,6 +1,11 @@
 #include "WaylandOutputViewport.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <exception>
+#include <string>
+
 #define class _class
 #define namespace _namespace
 #define static
@@ -47,12 +52,11 @@ static void geometry (
 static void mode (void* data, wl_output* output, uint32_t flags, int32_t width, int32_t height, int32_t refresh) {
     const auto viewport = static_cast<WaylandOutputViewport*> (data);
 
-    // update viewport size (physical pixels; logicalSize comes from xdg-output or layer shell configure)
-    viewport->size = { width, height };
-    viewport->viewport = { 0, 0, viewport->size.x * viewport->scale, viewport->size.y * viewport->scale };
-
-    if (viewport->layerSurface) {
-	viewport->resize ();
+    // Physical mode dimensions are unrotated; once a layer surface exists, zwlr_layer_surface_v1.configure
+    // provides the authoritative post-transform logical size (important for rotated/portrait outputs).
+    if (!viewport->layerSurface) {
+	viewport->size = { width, height };
+	viewport->viewport = { 0, 0, viewport->size.x * viewport->scale, viewport->size.y * viewport->scale };
     }
 
     if (viewport->initialized) {
@@ -132,7 +136,12 @@ static void xdgOutputDone (void* data, struct zxdg_output_v1* xdg_output) {
 }
 
 static void xdgOutputName (void* data, struct zxdg_output_v1* xdg_output, const char* name) {
-    // already handled by wl_output.name
+    const auto viewport = static_cast<WaylandOutputViewport*> (data);
+    // Fallback for compositors exposing wl_output < v4 where wl_output.name is not emitted
+    if (name && viewport->name.empty ()) {
+	viewport->name = name;
+	viewport->getDriver ()->getOutput ().reset ();
+    }
 }
 
 static void xdgOutputDescription (void* data, struct zxdg_output_v1* xdg_output, const char* description) {
@@ -148,10 +157,11 @@ constexpr struct zxdg_output_v1_listener xdgOutputListener = {
 };
 
 WaylandOutputViewport::WaylandOutputViewport (
-    WaylandOpenGLDriver* driver, uint32_t waylandName, struct wl_registry* registry
+    WaylandOpenGLDriver* driver, uint32_t waylandName, struct wl_registry* registry, uint32_t outputVersion
 ) : OutputViewport ({ 0, 0, 0, 0 }, "", true), size ({ 0, 0 }), waylandName (waylandName), m_driver (driver) {
-    // setup output listener
-    this->output = static_cast<wl_output*> (wl_registry_bind (registry, waylandName, &wl_output_interface, 4));
+    // Bind up to wl_output v4 (clamped to compositor's advertised version for broad Wayland compatibility)
+    const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (outputVersion, 4u));
+    this->output = static_cast<wl_output*> (wl_registry_bind (registry, waylandName, &wl_output_interface, bindVersion));
     wl_output_add_listener (output, &outputListener, this);
 }
 
@@ -215,7 +225,9 @@ void WaylandOutputViewport::setupLS () {
     wl_surface_commit (surface);
     wl_display_roundtrip (m_driver->getWaylandContext ()->display);
 
-    eglWindow = wl_egl_window_create (surface, size.x * scale, size.y * scale);
+    const int eglWidth = std::max (1, size.x * scale);
+    const int eglHeight = std::max (1, size.y * scale);
+    eglWindow = wl_egl_window_create (surface, eglWidth, eglHeight);
     eglSurface = m_driver->getEGLContext ()->eglCreatePlatformWindowSurfaceEXT (
 	m_driver->getEGLContext ()->display, m_driver->getEGLContext ()->config, eglWindow, nullptr
     );
@@ -223,19 +235,36 @@ void WaylandOutputViewport::setupLS () {
     wl_display_roundtrip (m_driver->getWaylandContext ()->display);
     wl_display_flush (m_driver->getWaylandContext ()->display);
 
-    static const auto XCURSORSIZE = getenv ("XCURSOR_SIZE") ? std::stoi (getenv ("XCURSOR_SIZE")) : 24;
-    const auto PRCURSORTHEME
-	= wl_cursor_theme_load (getenv ("XCURSOR_THEME"), XCURSORSIZE * scale, m_driver->getWaylandContext ()->shm);
-
-    if (!PRCURSORTHEME) {
-	sLog.exception ("Failed to get a cursor theme");
+    int cursorSize = 24;
+    if (const char* envCursorSize = getenv ("XCURSOR_SIZE"); envCursorSize && *envCursorSize) {
+	try {
+	    const int parsed = std::stoi (envCursorSize);
+	    if (parsed > 0 && parsed <= 256) {
+		cursorSize = parsed;
+	    }
+	} catch (const std::exception&) {
+	    cursorSize = 24;
+	}
     }
 
-    pointer = wl_cursor_theme_get_cursor (PRCURSORTHEME, "left_ptr");
-    cursorSurface = wl_compositor_create_surface (m_driver->getWaylandContext ()->compositor);
+    const char* cursorThemeName = getenv ("XCURSOR_THEME");
+    if (cursorThemeName && !*cursorThemeName) {
+	cursorThemeName = nullptr;
+    }
 
-    if (!cursorSurface) {
-	sLog.exception ("Failed to get a cursor surface");
+    this->cursorTheme
+	= wl_cursor_theme_load (cursorThemeName, cursorSize * scale, m_driver->getWaylandContext ()->shm);
+    if (!this->cursorTheme && cursorThemeName != nullptr) {
+	this->cursorTheme = wl_cursor_theme_load (nullptr, cursorSize * scale, m_driver->getWaylandContext ()->shm);
+    }
+
+    if (this->cursorTheme) {
+	pointer = wl_cursor_theme_get_cursor (this->cursorTheme, "left_ptr");
+	cursorSurface = wl_compositor_create_surface (m_driver->getWaylandContext ()->compositor);
+    } else {
+	sLog.error ("Could not load Wayland cursor theme; continuing without custom wallpaper cursor");
+	pointer = nullptr;
+	cursorSurface = nullptr;
     }
 
     if (eglMakeCurrent (
@@ -279,7 +308,7 @@ void WaylandOutputViewport::swapOutput () {
 }
 
 void WaylandOutputViewport::resize () {
-    if (!this->eglWindow) {
+    if (!this->eglWindow || this->size.x <= 0 || this->size.y <= 0) {
 	return;
     }
 

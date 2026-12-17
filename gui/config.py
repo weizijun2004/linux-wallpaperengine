@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from models import AppConfig, GlobalSettings, MonitorAssignment
+from models import AppConfig, GlobalSettings, MonitorAssignment, MonitorInfo
 
 CONFIG_DIR = Path.home() / ".config" / "linux-wallpaperengine-gui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -71,6 +71,190 @@ def get_restore_command() -> str:
     return "linux-wallpaperengine-gui --restore"
 
 
+def get_autostart_snippet() -> tuple[str, str]:
+    """Return (compositor_label, autostart_line) matching the active desktop session."""
+    restore_cmd = get_restore_command()
+    parts = shlex.split(restore_cmd)
+    if os.environ.get("NIRI_SOCKET"):
+        kdl_args = " ".join(f'"{p}"' for p in parts)
+        return ("Niri", f"spawn-at-startup {kdl_args}")
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return ("Hyprland", f"exec-once = {restore_cmd}")
+    if os.environ.get("SWAYSOCK"):
+        return ("Sway", f"exec {restore_cmd}")
+    st = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+    if st == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
+        return ("Wayland", restore_cmd)
+    return ("i3 / X11", f"exec --no-startup-id {restore_cmd}")
+
+
+def _connector_family(name: str) -> str:
+    up = name.strip().upper()
+    if up.startswith("HDMI"):
+        return "HDMI"
+    if up.startswith("EDP"):
+        return "EDP"
+    if up.startswith("DISPLAYPORT") or up.startswith("DP"):
+        return "DP"
+    if up.startswith("DVI"):
+        return "DVI"
+    if up.startswith("VGA"):
+        return "VGA"
+    if up.startswith("LVDS"):
+        return "LVDS"
+    return up.split("-", 1)[0]
+
+
+def _norm_id(value: str) -> str:
+    s = (value or "").strip()
+    return "" if s.lower() == "unknown" else s
+
+
+def _sync_monitor_metadata(assign: MonitorAssignment, mon: MonitorInfo, config_key: str) -> bool:
+    """Persist discovered EDID/hardware metadata & cross-session connector alias onto assignment.
+    Returns True if anything changed.
+    """
+    changed = False
+    make = _norm_id(mon.make)
+    model = _norm_id(mon.model)
+    serial = _norm_id(mon.serial)
+
+    # Prefer fuller manufacturer string (e.g. "Xiaomi Corporation") over 3-letter PNP code ("XMI")
+    if make and (not assign.monitor_make or (len(assign.monitor_make) <= 3 < len(make))):
+        assign.monitor_make = make
+        changed = True
+    if model and assign.monitor_model != model:
+        assign.monitor_model = model
+        changed = True
+    if serial and assign.monitor_serial != serial:
+        assign.monitor_serial = serial
+        changed = True
+    if mon.name and mon.name != config_key and mon.name not in assign.monitor_aliases:
+        assign.monitor_aliases.append(mon.name)
+        changed = True
+    return changed
+
+
+def resolve_monitor_keys(
+    cfg: AppConfig,
+    monitors: list[MonitorInfo],
+    *,
+    create_missing: bool = False,
+) -> tuple[dict[str, str], bool]:
+    """Map each currently connected monitor's live connector name to its config key in cfg.monitors.
+
+    Resolution order:
+    1. Exact connector name match (e.g. DP-2 -> DP-2)
+    2. Saved cross-session connector alias (e.g. HDMI-A-2 <-> HDMI-1)
+    3. EDID serial (+ model) match, then unique EDID model match
+    4. Unique connector-family match (e.g. sole unmatched HDMI-A-2 <-> sole unmatched HDMI-1)
+
+    Returns (live_name_to_config_key, config_metadata_dirty).
+    """
+    mapping: dict[str, str] = {}
+    claimed: set[str] = set()
+    dirty = False
+
+    # Pass 1: exact connector name
+    for mon in monitors:
+        if mon.name in cfg.monitors and mon.name not in claimed:
+            mapping[mon.name] = mon.name
+            claimed.add(mon.name)
+
+    # Pass 2: previously recorded connector alias
+    for mon in monitors:
+        if mon.name in mapping:
+            continue
+        for key, assign in cfg.monitors.items():
+            if key in claimed:
+                continue
+            if mon.name in assign.monitor_aliases:
+                mapping[mon.name] = key
+                claimed.add(key)
+                break
+
+    # Pass 3a: EDID serial match (most reliable across cables/ports/sessions)
+    for mon in monitors:
+        if mon.name in mapping:
+            continue
+        serial = _norm_id(mon.serial).lower()
+        model = _norm_id(mon.model).lower()
+        if not serial:
+            continue
+        candidates = [
+            key
+            for key, assign in cfg.monitors.items()
+            if key not in claimed
+            and _norm_id(assign.monitor_serial).lower() == serial
+            and (not model or not _norm_id(assign.monitor_model) or _norm_id(assign.monitor_model).lower() == model)
+        ]
+        if len(candidates) == 1:
+            mapping[mon.name] = candidates[0]
+            claimed.add(candidates[0])
+
+    # Pass 3b: unique EDID model match
+    unresolved = [m for m in monitors if m.name not in mapping]
+    model_counts: dict[str, int] = {}
+    for mon in unresolved:
+        ml = _norm_id(mon.model).lower()
+        if ml:
+            model_counts[ml] = model_counts.get(ml, 0) + 1
+
+    for mon in unresolved:
+        ml = _norm_id(mon.model).lower()
+        if not ml or model_counts.get(ml, 0) != 1:
+            continue
+        candidates = [
+            key
+            for key, assign in cfg.monitors.items()
+            if key not in claimed and _norm_id(assign.monitor_model).lower() == ml
+        ]
+        if len(candidates) == 1:
+            mapping[mon.name] = candidates[0]
+            claimed.add(candidates[0])
+
+    # Pass 4: unique connector-family fallback (e.g. first-time X11 HDMI-1 -> Wayland HDMI-A-2)
+    unresolved = [m for m in monitors if m.name not in mapping]
+    fam_mon_counts: dict[str, int] = {}
+    for mon in unresolved:
+        fam = _connector_family(mon.name)
+        fam_mon_counts[fam] = fam_mon_counts.get(fam, 0) + 1
+
+    for mon in unresolved:
+        fam = _connector_family(mon.name)
+        if fam_mon_counts.get(fam, 0) != 1:
+            continue
+        candidates = [
+            key
+            for key in cfg.monitors
+            if key not in claimed and _connector_family(key) == fam
+        ]
+        if len(candidates) == 1:
+            mapping[mon.name] = candidates[0]
+            claimed.add(candidates[0])
+
+    # Sync hardware metadata and aliases on all matched entries
+    for mon in monitors:
+        key = mapping.get(mon.name)
+        if key is not None:
+            if _sync_monitor_metadata(cfg.monitors[key], mon, key):
+                dirty = True
+        elif create_missing:
+            is_secondary = not mon.primary and len(monitors) > 1
+            assign = MonitorAssignment(
+                silent=is_secondary,
+                monitor_make=_norm_id(mon.make),
+                monitor_model=_norm_id(mon.model),
+                monitor_serial=_norm_id(mon.serial),
+            )
+            cfg.monitors[mon.name] = assign
+            mapping[mon.name] = mon.name
+            claimed.add(mon.name)
+            dirty = True
+
+    return mapping, dirty
+
+
 def load_config() -> AppConfig:
     cfg = AppConfig(
         settings=GlobalSettings(
@@ -101,7 +285,17 @@ def load_config() -> AppConfig:
                 cfg.settings.binary_path = s["binary_path"]
         if s.get("x11_mode") in ("desktop", "root"):
             cfg.settings.x11_mode = s["x11_mode"]
+        if s.get("wayland_layer") in ("background", "bottom", "top", "overlay"):
+            cfg.settings.wayland_layer = s["wayland_layer"]
+        if s.get("hwdec") in ("auto", "nvdec-copy", "no"):
+            cfg.settings.hwdec = s["hwdec"]
+        ignore_ids = s.get("wayland_fullscreen_pause_ignore_appids")
+        if isinstance(ignore_ids, list):
+            cfg.settings.wayland_fullscreen_pause_ignore_appids = [
+                str(x).strip() for x in ignore_ids if isinstance(x, str) and x.strip()
+            ]
         for bkey in (
+            "wayland_fullscreen_pause_only_active",
             "mouse_passthrough",
             "disable_mouse",
             "disable_parallax",
@@ -119,6 +313,12 @@ def load_config() -> AppConfig:
         for mname, mdata in mons.items():
             if not isinstance(mdata, dict):
                 continue
+            raw_aliases = mdata.get("monitor_aliases", [])
+            aliases = (
+                [str(x).strip() for x in raw_aliases if isinstance(x, str) and x.strip()]
+                if isinstance(raw_aliases, list)
+                else []
+            )
             assign = MonitorAssignment(
                 wallpaper_path=str(mdata.get("wallpaper_path", "")),
                 scaling=mdata.get("scaling", "fill")
@@ -127,6 +327,10 @@ def load_config() -> AppConfig:
                 silent=bool(mdata.get("silent", False)),
                 volume=max(0, min(128, int(mdata.get("volume", 15)))),
                 fps=max(10, min(240, int(mdata.get("fps", 30)))),
+                monitor_make=str(mdata.get("monitor_make", "") or ""),
+                monitor_model=str(mdata.get("monitor_model", "") or ""),
+                monitor_serial=str(mdata.get("monitor_serial", "") or ""),
+                monitor_aliases=aliases,
             )
             ov = mdata.get("property_overrides", {})
             if isinstance(ov, dict):
@@ -140,6 +344,26 @@ def load_config() -> AppConfig:
     return cfg
 
 
+def _serialize_monitor(assign: MonitorAssignment) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "wallpaper_path": assign.wallpaper_path,
+        "scaling": assign.scaling,
+        "silent": assign.silent,
+        "volume": assign.volume,
+        "fps": assign.fps,
+        "property_overrides": assign.property_overrides,
+    }
+    if assign.monitor_make:
+        out["monitor_make"] = assign.monitor_make
+    if assign.monitor_model:
+        out["monitor_model"] = assign.monitor_model
+    if assign.monitor_serial:
+        out["monitor_serial"] = assign.monitor_serial
+    if assign.monitor_aliases:
+        out["monitor_aliases"] = assign.monitor_aliases
+    return out
+
+
 def save_config(cfg: AppConfig) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -148,6 +372,10 @@ def save_config(cfg: AppConfig) -> None:
             "assets_dir": cfg.settings.assets_dir,
             "binary_path": cfg.settings.binary_path,
             "x11_mode": cfg.settings.x11_mode,
+            "wayland_layer": cfg.settings.wayland_layer,
+            "wayland_fullscreen_pause_only_active": cfg.settings.wayland_fullscreen_pause_only_active,
+            "wayland_fullscreen_pause_ignore_appids": cfg.settings.wayland_fullscreen_pause_ignore_appids,
+            "hwdec": cfg.settings.hwdec,
             "mouse_passthrough": cfg.settings.mouse_passthrough,
             "disable_mouse": cfg.settings.disable_mouse,
             "disable_parallax": cfg.settings.disable_parallax,
@@ -157,14 +385,7 @@ def save_config(cfg: AppConfig) -> None:
             "color_scheme": cfg.settings.color_scheme,
         },
         "monitors": {
-            mname: {
-                "wallpaper_path": assign.wallpaper_path,
-                "scaling": assign.scaling,
-                "silent": assign.silent,
-                "volume": assign.volume,
-                "fps": assign.fps,
-                "property_overrides": assign.property_overrides,
-            }
+            mname: _serialize_monitor(assign)
             for mname, assign in cfg.monitors.items()
         },
     }

@@ -15,23 +15,31 @@ if _GUI_DIR not in sys.path:
 
 
 def _cmd_restore(delay: float) -> int:
-    from config import load_config
+    from config import load_config, resolve_monitor_keys, save_config
     from engine import EngineManager
-    from monitors import detect_monitors_xrandr
+    from monitors import detect_monitors, detect_session_type
 
     if delay > 0:
         time.sleep(delay)
 
     cfg = load_config()
-    connected = detect_monitors_xrandr()
-    connected_names = {m.name for m in connected}
+    connected = detect_monitors()
 
-    if connected_names:
-        active = {
-            m: a
-            for m, a in cfg.monitors.items()
-            if m in connected_names and a.wallpaper_path and Path(a.wallpaper_path).is_dir()
-        }
+    if connected:
+        key_map, dirty = resolve_monitor_keys(cfg, connected, create_missing=False)
+        if dirty:
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+        active = {}
+        for mon in connected:
+            cfg_key = key_map.get(mon.name)
+            if not cfg_key:
+                continue
+            assign = cfg.monitors.get(cfg_key)
+            if assign and assign.wallpaper_path and Path(assign.wallpaper_path).is_dir():
+                active[mon.name] = assign
     else:
         active = {
             m: a
@@ -49,7 +57,7 @@ def _cmd_restore(delay: float) -> int:
     ok, msg = engine.apply_all(active, cfg.settings)
     if ok:
         mons = ", ".join(active.keys())
-        print(f"linux-wallpaperengine-gui: {msg} ({mons})")
+        print(f"linux-wallpaperengine-gui: [{detect_session_type()}] {msg} ({mons})")
         return 0
     print(f"linux-wallpaperengine-gui: 還原失敗: {msg}", file=sys.stderr)
     return 1
@@ -94,14 +102,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--restore",
         action="store_true",
-        help="不開啟視窗，直接背景套用上次儲存的多螢幕桌布組合（供 i3 / 開機自動執行使用）",
+        help="不開啟視窗，直接背景套用上次儲存的多螢幕桌布組合（支援 Wayland / X11 開機自動執行）",
     )
     parser.add_argument(
         "--delay",
         type=float,
         default=0.0,
         metavar="SEC",
-        help="搭配 --restore 使用，延遲指定秒數再套用（等待 xrandr 螢幕初始化用）",
+        help="搭配 --restore 使用，延遲指定秒數再套用（等待輸出裝置初始化用）",
     )
     parser.add_argument(
         "--stop",
@@ -122,7 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     # Parse known args so GTK/GLib flags can pass through when opening the GUI
     ns, remaining = parser.parse_known_args(args_list)
 
-    os.environ.setdefault("XDG_SESSION_TYPE", "x11")
+    from monitors import detect_session_type
+
+    os.environ["XDG_SESSION_TYPE"] = detect_session_type()
     os.environ.setdefault("__GL_THREADED_OPTIMIZATIONS", "0")
 
     if ns.restore:

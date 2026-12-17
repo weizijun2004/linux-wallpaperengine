@@ -19,12 +19,25 @@ After installing the RPM (or via `./run-gui.sh` when running from source):
 
 Closing the GUI window always keeps applied wallpapers running in detached background sessions. Configuration and PID tracking live in `~/.config/linux-wallpaperengine-gui/`.
 
-### i3 / X11 Autostart
-Add one line to `~/.config/i3/config` (works like `nitrogen --restore` — changing wallpapers in the GUI automatically updates what restores on next login):
+### Autostart (Wayland & X11)
+`linux-wallpaperengine-gui --restore` works identically on both **Wayland** (Niri, Hyprland, Sway, wlroots) and **X11** (i3, XFCE, etc.), automatically detecting outputs and matching physical monitors via EDID/aliases across sessions:
 
-```text
-exec --no-startup-id linux-wallpaperengine-gui --restore
-```
+- **Niri** (`~/.config/niri/config.kdl`):
+  ```kdl
+  spawn-at-startup "linux-wallpaperengine-gui" "--restore"
+  ```
+- **Hyprland** (`~/.config/hypr/hyprland.conf`):
+  ```text
+  exec-once = linux-wallpaperengine-gui --restore
+  ```
+- **Sway** (`~/.config/sway/config`):
+  ```text
+  exec linux-wallpaperengine-gui --restore
+  ```
+- **i3 / X11** (`~/.config/i3/config`):
+  ```text
+  exec --no-startup-id linux-wallpaperengine-gui --restore
+  ```
 
 ---
 
@@ -42,6 +55,7 @@ You can pass either a Steam Workshop ID (e.g. `2869756943`) or a path to a wallp
 
 | Option | Description |
 |--------|-------------|
+| `--layer <background\|bottom\|top\|overlay>` | **Wayland**: `wlr-layer-shell` layer (GUI defaults to `background`; engine CLI defaults to `bottom`) |
 | `--x11-mode <desktop\|root>` | **X11**: `desktop` (default, GPU desktop window compatible with `picom`/i3) or `root` (legacy root pixmap) |
 | `--mouse-passthrough` | Pass mouse clicks to interactive desktop wallpapers even when windows cover the desktop |
 | `--screen-root <screen>` | Set wallpaper on a specific XRandr / Wayland output (e.g. `DP-2`, `HDMI-1`) |
@@ -99,5 +113,5 @@ linux-wallpaperengine --screenshot ~/wallpaper.png --screenshot-delay 30 2370927
 ## 4. Platform Notes
 
 - **X11 + Compositor (`picom` / `i3` / `xfce4-panel`)**: Use the default `--x11-mode desktop`, which renders into an OpenGL `_NET_WM_WINDOW_TYPE_DESKTOP` window behind normal windows and panels. Use `--x11-mode root` only if you specifically need legacy root-pixmap rendering without a compositor.
-- **Wayland**: Works with compositors supporting `wlr-layer-shell-unstable` and `xdg-output-unstable-v1`.
+- **Wayland**: Works with compositors supporting `wlr-layer-shell-unstable-v1` and `xdg-output-unstable-v1` (Sway, Hyprland, Niri, River, LabWC, Wayfire, etc.). On Niri, pair `--layer background` with `layer-rule { match namespace="^linux-wallpaperengine$"; place-within-backdrop true; }` and `layout { background-color "transparent"; }`.
 - **NVIDIA**: On X11 with proprietary NVIDIA drivers, setting `__GL_THREADED_OPTIMIZATIONS=0` prevents GLFW/OpenGL deadlocks (automatically set by the packaged `/usr/bin/linux-wallpaperengine` and `/usr/bin/linux-wallpaperengine-gui` wrappers).

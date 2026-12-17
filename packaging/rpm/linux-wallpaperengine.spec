@@ -9,7 +9,7 @@
 
 Name:           linux-wallpaperengine
 Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
-Release:        %{?pkg_release}%{!?pkg_release:7}
+Release:        %{?pkg_release}%{!?pkg_release:9}
 Summary:        Steam Wallpaper Engine renderer and GTK4 multi-monitor manager for Linux
 License:        GPL-3.0-or-later
 URL:            https://github.com/Almamu/linux-wallpaperengine
@@ -24,13 +24,13 @@ Requires:       typelib(Adw) = 1
 Requires:       typelib(Gtk) = 4.0
 Requires:       typelib(PangoCairo) = 1.0
 Requires:       typelib(GdkPixbuf) = 2.0
-Requires:       xrandr
+Recommends:     xrandr
 
 %description
 Linux Wallpaper Engine with enhanced SceneScript, Puppet, CText, Web (CEF),
-and X11 desktop-window support, bundled with a native GTK4/Libadwaita
-multi-monitor frontend and a nitrogen-style headless restore command
-(linux-wallpaperengine-gui --restore) for session autostart.
+native Wayland (wlr-layer-shell) and X11 desktop-window support, bundled with a
+native GTK4/Libadwaita multi-monitor frontend and a nitrogen-style headless
+restore command (linux-wallpaperengine-gui --restore) for session autostart.
 
 %prep
 # Built from pre-compiled local workspace passed via --define "workspace_dir ..."
@@ -100,7 +100,13 @@ python3 -m compileall -q -f -d "%{_datadir}/linux-wallpaperengine-gui" "${GUI_DI
 # 3. Install /usr/bin wrappers
 cat > "%{buildroot}%{_bindir}/linux-wallpaperengine" << 'EOF'
 #!/usr/bin/env bash
-export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
+if [[ -z "${XDG_SESSION_TYPE:-}" ]]; then
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        export XDG_SESSION_TYPE="wayland"
+    else
+        export XDG_SESSION_TYPE="x11"
+    fi
+fi
 export __GL_THREADED_OPTIMIZATIONS="${__GL_THREADED_OPTIMIZATIONS:-0}"
 exec /usr/lib64/linux-wallpaperengine/linux-wallpaperengine "$@"
 EOF
@@ -108,7 +114,13 @@ chmod 0755 "%{buildroot}%{_bindir}/linux-wallpaperengine"
 
 cat > "%{buildroot}%{_bindir}/linux-wallpaperengine-gui" << 'EOF'
 #!/usr/bin/env bash
-export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
+if [[ -z "${XDG_SESSION_TYPE:-}" ]]; then
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        export XDG_SESSION_TYPE="wayland"
+    else
+        export XDG_SESSION_TYPE="x11"
+    fi
+fi
 export GDK_DEBUG="${GDK_DEBUG:-no-portals}"
 export __GL_THREADED_OPTIMIZATIONS="${__GL_THREADED_OPTIMIZATIONS:-0}"
 exec python3 /usr/share/linux-wallpaperengine-gui/cli.py "$@"
@@ -130,6 +142,28 @@ install -m 0644 "%{workspace_dir}/packaging/rpm/io.github.linux_wallpaperengine.
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linux_wallpaperengine.gui.svg
 
 %changelog
+* Thu Dec 17 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-9
+- Fix Wayland output hotplug and DPMS sleep/wake recovery: handle
+  wl_registry.global_remove and newly advertised wl_output globals by
+  cleanly detaching/recreating wlr-layer-shell EGL surfaces and restarting
+  frame callbacks when a monitor disconnects during idle standby and wakes up.
+- Prevent wl_output.mode from overwriting rotated logical sizes after
+  layer-surface configure and clean up cursor theme/surface/callback resources
+  on layer close or driver teardown.
+
+* Wed Dec 16 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-8
+- Native Wayland (wlroots / Niri / Hyprland / Sway) support across GUI,
+  --restore CLI, and wrappers: detect Wayland outputs via compositor IPC,
+  wlr-randr, GDK4, or DRM sysfs without calling XWayland xrandr.
+- Cross-session monitor identity matching via EDID serial/model and connector
+  aliases (seamlessly maps e.g. X11 HDMI-1 <-> Wayland HDMI-A-2 in config.json).
+- Expose Wayland --layer (default: background), --fullscreen-pause-only-active,
+  --fullscreen-pause-ignore-appid, and --hwdec in GUI settings and EngineManager;
+  avoid X11-only flags and root-pixmap branches under Wayland.
+- Harden Wayland C++ backend: per-monitor fullscreen pause via wl_output +
+  output_enter/output_leave, safe wl_output/toplevel protocol version clamping,
+  graceful XCURSOR fallback, and WAYLAND_DISPLAY session auto-detection.
+
 * Sat Dec 12 2026 Linux Wallpaper Engine Fork <noreply@github.com> - 1.0.0-7
 - Make X11 fullscreen detection per-monitor aware (via XTranslateCoordinates)
   and cache EWMH atoms so fullscreen on one monitor does not pause other monitors.

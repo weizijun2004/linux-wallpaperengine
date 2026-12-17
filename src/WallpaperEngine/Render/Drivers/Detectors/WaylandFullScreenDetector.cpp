@@ -2,8 +2,21 @@
 
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/Drivers/VideoFactories.h"
+
+#define class _class
+#define namespace _namespace
+#define static
+extern "C" {
 #include "wlr-foreign-toplevel-management-unstable-v1-protocol.h"
+#include "xdg-output-unstable-v1-protocol.h"
+}
+#undef class
+#undef namespace
+#undef static
+
+#include <algorithm>
 #include <cstring>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -43,48 +56,6 @@ namespace {
 	return false;
     }
 
-    struct FullscreenState {
-	bool pending = false;
-	bool current = false;
-	bool pendingActivated = false;
-	bool currentActivated = false;
-	std::string appId {};
-	WallpaperEngine::Render::Drivers::Detectors::WaylandFullscreenDetectorCallbackData* const data;
-    };
-
-    void toplevelHandleTitle (void*, struct zwlr_foreign_toplevel_handle_v1*, const char*) { }
-
-    void toplevelHandleAppId (void* data, struct zwlr_foreign_toplevel_handle_v1*, const char* appId) {
-	const auto state = static_cast<FullscreenState*> (data);
-	if (appId) {
-	    state->appId = appId;
-	}
-    }
-
-    void toplevelHandleOutputEnter (void*, struct zwlr_foreign_toplevel_handle_v1*, struct wl_output*) { }
-
-    void toplevelHandleOutputLeave (void*, struct zwlr_foreign_toplevel_handle_v1*, struct wl_output*) { }
-
-    void
-    toplevelHandleParent (void*, struct zwlr_foreign_toplevel_handle_v1*, struct zwlr_foreign_toplevel_handle_v1*) { }
-
-    void toplevelHandleState (void* data, struct zwlr_foreign_toplevel_handle_v1*, struct wl_array* state) {
-	const auto toplevel = static_cast<FullscreenState*> (data);
-	const auto begin = static_cast<uint32_t*> (state->data);
-
-	toplevel->pending = false;
-	toplevel->pendingActivated = false;
-
-	for (auto it = begin; it < begin + state->size / sizeof (uint32_t); ++it) {
-	    if (*it == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) {
-		toplevel->pending = true;
-	    }
-	    if (*it == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) {
-		toplevel->pendingActivated = true;
-	    }
-	}
-    }
-
     bool isRelevant (
 	const WallpaperEngine::Application::ApplicationContext& ctx, const bool fullscreen, const bool activated,
 	const std::string& appId
@@ -111,110 +82,226 @@ namespace {
 	return true;
     }
 
-    bool isFullscreenRelevant (const FullscreenState& toplevel) {
-	const auto& ctx = toplevel.data->detector->getApplicationContext ();
-	return isRelevant (ctx, toplevel.pending, toplevel.pendingActivated, toplevel.appId);
+    void toplevelHandleTitle (void*, struct zwlr_foreign_toplevel_handle_v1*, const char*) { }
+
+    void toplevelHandleAppId (void* data, struct zwlr_foreign_toplevel_handle_v1*, const char* appId) {
+	const auto state = static_cast<WaylandToplevelState*> (data);
+	state->pendingAppId = appId ? appId : "";
     }
 
-    bool isCurrentlyRelevant (const FullscreenState& toplevel) {
-	const auto& ctx = toplevel.data->detector->getApplicationContext ();
-	return isRelevant (ctx, toplevel.current, toplevel.currentActivated, toplevel.appId);
+    void toplevelHandleOutputEnter (void* data, struct zwlr_foreign_toplevel_handle_v1*, struct wl_output* output) {
+	const auto state = static_cast<WaylandToplevelState*> (data);
+	if (output != nullptr) {
+	    state->outputs.insert (output);
+	}
     }
 
-    void toplevelHandleDone (void* data, struct zwlr_foreign_toplevel_handle_v1* handle) {
-	const auto toplevel = static_cast<FullscreenState*> (data);
+    void toplevelHandleOutputLeave (void* data, struct zwlr_foreign_toplevel_handle_v1*, struct wl_output* output) {
+	const auto state = static_cast<WaylandToplevelState*> (data);
+	if (output != nullptr) {
+	    state->outputs.erase (output);
+	}
+    }
 
-	const bool pendingRelevant = isFullscreenRelevant (*toplevel);
-	const bool currentRelevant = isCurrentlyRelevant (*toplevel);
+    void
+    toplevelHandleParent (void*, struct zwlr_foreign_toplevel_handle_v1*, struct zwlr_foreign_toplevel_handle_v1*) { }
 
-	if (currentRelevant != pendingRelevant) {
-	    if (pendingRelevant) {
-		++(*toplevel->data->fullscreenCount);
-	    } else {
-		if (*toplevel->data->fullscreenCount == 0) {
-		    sLog.error ("Fullscreen count underflow!!!");
-		} else {
-		    --(*toplevel->data->fullscreenCount);
-		}
+    void toplevelHandleState (void* data, struct zwlr_foreign_toplevel_handle_v1*, struct wl_array* state) {
+	const auto toplevel = static_cast<WaylandToplevelState*> (data);
+	const auto begin = static_cast<uint32_t*> (state->data);
+
+	toplevel->pendingFullscreen = false;
+	toplevel->pendingActivated = false;
+
+	for (auto it = begin; it < begin + state->size / sizeof (uint32_t); ++it) {
+	    if (*it == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) {
+		toplevel->pendingFullscreen = true;
+	    }
+	    if (*it == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) {
+		toplevel->pendingActivated = true;
 	    }
 	}
+    }
 
-	toplevel->current = toplevel->pending;
+    void toplevelHandleDone (void* data, struct zwlr_foreign_toplevel_handle_v1*) {
+	const auto toplevel = static_cast<WaylandToplevelState*> (data);
+	toplevel->currentFullscreen = toplevel->pendingFullscreen;
 	toplevel->currentActivated = toplevel->pendingActivated;
+	toplevel->currentAppId = toplevel->pendingAppId;
     }
 
-    void toplevelHandleClosed (void* data, struct zwlr_foreign_toplevel_handle_v1* handle) {
-	const auto toplevel = static_cast<FullscreenState*> (data);
+    void outputHandleGeometry (
+	void*, struct wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t
+    ) { }
 
-	// If it was counted as relevant fullscreen, remove it.
-	const bool currentRelevant = isCurrentlyRelevant (*toplevel);
+    void outputHandleMode (void*, struct wl_output*, uint32_t, int32_t, int32_t, int32_t) { }
 
-	if (currentRelevant) {
-	    if (*toplevel->data->fullscreenCount == 0) {
-		sLog.error ("Fullscreen count underflow!!!");
-	    } else {
-		--(*toplevel->data->fullscreenCount);
-	    }
-	}
+    void outputHandleDone (void*, struct wl_output*) { }
 
-	zwlr_foreign_toplevel_handle_v1_destroy (handle);
-	delete toplevel;
+    void outputHandleScale (void*, struct wl_output*, int32_t) { }
+
+    void outputHandleDescription (void*, struct wl_output*, const char*) { }
+
+    void xdgOutputHandleLogicalPosition (void*, struct zxdg_output_v1*, int32_t, int32_t) { }
+
+    void xdgOutputHandleLogicalSize (void*, struct zxdg_output_v1*, int32_t, int32_t) { }
+
+    void xdgOutputHandleDone (void*, struct zxdg_output_v1*) { }
+
+    void xdgOutputHandleDescription (void*, struct zxdg_output_v1*, const char*) { }
+
+} // anonymous namespace
+
+void outputHandleName (void* data, struct wl_output* output, const char* name) {
+    const auto binding = static_cast<WaylandOutputBinding*> (data);
+    if (name && *name) {
+	binding->name = name;
+	binding->detector->m_outputNames[output] = binding->name;
     }
+}
 
-    constexpr struct zwlr_foreign_toplevel_handle_v1_listener toplevelHandleListener = {
-	.title = toplevelHandleTitle,
-	.app_id = toplevelHandleAppId,
-	.output_enter = toplevelHandleOutputEnter,
-	.output_leave = toplevelHandleOutputLeave,
-	.state = toplevelHandleState,
-	.done = toplevelHandleDone,
-	.closed = toplevelHandleClosed,
-	.parent = toplevelHandleParent,
+void xdgOutputHandleName (void* data, struct zxdg_output_v1*, const char* name) {
+    const auto binding = static_cast<WaylandOutputBinding*> (data);
+    if (name && *name && binding->name.empty ()) {
+	binding->name = name;
+	binding->detector->m_outputNames[binding->output] = binding->name;
+    }
+}
+
+void toplevelHandleClosed (void* data, struct zwlr_foreign_toplevel_handle_v1* handle) {
+    const auto toplevel = static_cast<WaylandToplevelState*> (data);
+    if (toplevel->detector != nullptr) {
+	toplevel->detector->m_toplevels.erase (toplevel);
+    }
+    zwlr_foreign_toplevel_handle_v1_destroy (handle);
+    delete toplevel;
+}
+
+constexpr struct zwlr_foreign_toplevel_handle_v1_listener toplevelHandleListener = {
+    .title = toplevelHandleTitle,
+    .app_id = toplevelHandleAppId,
+    .output_enter = toplevelHandleOutputEnter,
+    .output_leave = toplevelHandleOutputLeave,
+    .state = toplevelHandleState,
+    .done = toplevelHandleDone,
+    .closed = toplevelHandleClosed,
+    .parent = toplevelHandleParent,
+};
+
+constexpr struct wl_output_listener detectorOutputListener = {
+    .geometry = outputHandleGeometry,
+    .mode = outputHandleMode,
+    .done = outputHandleDone,
+    .scale = outputHandleScale,
+    .name = outputHandleName,
+    .description = outputHandleDescription,
+};
+
+constexpr struct zxdg_output_v1_listener detectorXdgOutputListener = {
+    .logical_position = xdgOutputHandleLogicalPosition,
+    .logical_size = xdgOutputHandleLogicalSize,
+    .done = xdgOutputHandleDone,
+    .name = xdgOutputHandleName,
+    .description = xdgOutputHandleDescription,
+};
+
+void handleToplevel (
+    void* data, struct zwlr_foreign_toplevel_manager_v1*, struct zwlr_foreign_toplevel_handle_v1* handle
+) {
+    const auto detector = static_cast<WaylandFullScreenDetector*> (data);
+    const auto toplevel = new WaylandToplevelState {
+	.handle = handle,
+	.detector = detector,
     };
+    detector->m_toplevels.insert (toplevel);
+    zwlr_foreign_toplevel_handle_v1_add_listener (handle, &toplevelHandleListener, toplevel);
+}
 
-    void handleToplevel (
-	void* data, struct zwlr_foreign_toplevel_manager_v1* manager, struct zwlr_foreign_toplevel_handle_v1* handle
-    ) {
-	const auto cb
-	    = static_cast<WallpaperEngine::Render::Drivers::Detectors::WaylandFullscreenDetectorCallbackData*> (data);
-	const auto toplevel = new FullscreenState {
-	    .pending = false,
-	    .current = false,
-	    .pendingActivated = false,
-	    .currentActivated = false,
-	    .appId = {},
-	    .data = cb,
-	};
-	zwlr_foreign_toplevel_handle_v1_add_listener (handle, &toplevelHandleListener, toplevel);
+void handleFinished (void* data, struct zwlr_foreign_toplevel_manager_v1* manager) {
+    const auto detector = static_cast<WaylandFullScreenDetector*> (data);
+    if (detector != nullptr && detector->m_toplevelManager == manager) {
+	detector->m_toplevelManager = nullptr;
     }
+    zwlr_foreign_toplevel_manager_v1_destroy (manager);
+}
 
-    void handleFinished (void* data, struct zwlr_foreign_toplevel_manager_v1* manager) {
-	zwlr_foreign_toplevel_manager_v1_destroy (manager);
+constexpr struct zwlr_foreign_toplevel_manager_v1_listener toplevelManagerListener = {
+    .toplevel = handleToplevel,
+    .finished = handleFinished,
+};
+
+void WaylandFullScreenDetector::attachXdgOutput (WaylandOutputBinding* binding) {
+    if (!this->m_xdgOutputManager || !binding || binding->xdgOutput || !binding->output) {
+	return;
     }
-
-    zwlr_foreign_toplevel_manager_v1_listener toplevelManagerListener = {
-	.toplevel = handleToplevel,
-	.finished = handleFinished,
-    };
-
-}; // anonymous namespace
+    binding->xdgOutput = zxdg_output_manager_v1_get_xdg_output (this->m_xdgOutputManager, binding->output);
+    if (binding->xdgOutput) {
+	zxdg_output_v1_add_listener (binding->xdgOutput, &detectorXdgOutputListener, binding);
+    }
+}
 
 void handleGlobal (void* data, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
     const auto detector = static_cast<WaylandFullScreenDetector*> (data);
     if (strcmp (interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 3u));
 	detector->m_toplevelManager = static_cast<zwlr_foreign_toplevel_manager_v1*> (
-	    wl_registry_bind (registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 3)
+	    wl_registry_bind (registry, name, &zwlr_foreign_toplevel_manager_v1_interface, bindVersion)
 	);
 	if (detector->m_toplevelManager) {
 	    zwlr_foreign_toplevel_manager_v1_add_listener (
-		detector->m_toplevelManager, &toplevelManagerListener, &detector->m_callbackData
+		detector->m_toplevelManager, &toplevelManagerListener, detector
 	    );
+	}
+    } else if (strcmp (interface, wl_output_interface.name) == 0) {
+	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 4u));
+	auto* output = static_cast<wl_output*> (wl_registry_bind (registry, name, &wl_output_interface, bindVersion));
+	if (output) {
+	    auto* binding = new WaylandOutputBinding {
+		.globalName = name,
+		.output = output,
+		.xdgOutput = nullptr,
+		.name = {},
+		.detector = detector,
+	    };
+	    wl_output_add_listener (output, &detectorOutputListener, binding);
+	    detector->m_outputs[name] = binding;
+	    detector->attachXdgOutput (binding);
+	}
+    } else if (strcmp (interface, zxdg_output_manager_v1_interface.name) == 0) {
+	const uint32_t bindVersion = std::max<uint32_t> (1u, std::min<uint32_t> (version, 3u));
+	detector->m_xdgOutputManager = static_cast<zxdg_output_manager_v1*> (
+	    wl_registry_bind (registry, name, &zxdg_output_manager_v1_interface, bindVersion)
+	);
+	for (auto& [_, binding] : detector->m_outputs) {
+	    detector->attachXdgOutput (binding);
 	}
     }
 }
 
-void handleGlobalRemoved (void* data, struct wl_registry* registry, uint32_t id) {
-    // todo: outputs
+void handleGlobalRemoved (void* data, struct wl_registry*, uint32_t id) {
+    const auto detector = static_cast<WaylandFullScreenDetector*> (data);
+    const auto it = detector->m_outputs.find (id);
+    if (it == detector->m_outputs.end ()) {
+	return;
+    }
+
+    WaylandOutputBinding* binding = it->second;
+    if (binding != nullptr) {
+	if (binding->output != nullptr) {
+	    detector->m_outputNames.erase (binding->output);
+	    for (auto* toplevel : detector->m_toplevels) {
+		toplevel->outputs.erase (binding->output);
+	    }
+	}
+	if (binding->xdgOutput != nullptr) {
+	    zxdg_output_v1_destroy (binding->xdgOutput);
+	}
+	if (binding->output != nullptr) {
+	    wl_output_destroy (binding->output);
+	}
+	delete binding;
+    }
+    detector->m_outputs.erase (it);
 }
 
 constexpr struct wl_registry_listener registryListener = {
@@ -223,41 +310,121 @@ constexpr struct wl_registry_listener registryListener = {
 };
 
 WaylandFullScreenDetector::WaylandFullScreenDetector (Application::ApplicationContext& appContext) :
-    FullScreenDetector (appContext), m_callbackData { .detector = this, .fullscreenCount = &m_fullscreenCount } {
+    FullScreenDetector (appContext) {
     m_display = wl_display_connect (nullptr);
     if (!m_display) {
 	sLog.exception ("Failed to query wayland display");
     }
 
-    const auto registry = wl_display_get_registry (m_display);
-    wl_registry_add_listener (registry, &registryListener, this);
-    wl_display_roundtrip (m_display); // load list of toplevels
+    m_registry = wl_display_get_registry (m_display);
+    wl_registry_add_listener (m_registry, &registryListener, this);
+    wl_display_roundtrip (m_display); // bind globals (toplevel manager, outputs, xdg-output)
     if (!m_toplevelManager) {
 	sLog.out ("Fullscreen detection not supported by your Wayland compositor");
     } else {
-	wl_display_roundtrip (m_display); // load toplevel details
+	wl_display_roundtrip (m_display); // load output names and initial toplevel states
     }
 }
 
 WaylandFullScreenDetector::~WaylandFullScreenDetector () {
-    if (m_display) {
-	wl_display_disconnect (m_display);
+    for (auto* toplevel : this->m_toplevels) {
+	if (toplevel->handle != nullptr) {
+	    zwlr_foreign_toplevel_handle_v1_destroy (toplevel->handle);
+	}
+	delete toplevel;
+    }
+    this->m_toplevels.clear ();
+
+    for (auto& [_, binding] : this->m_outputs) {
+	if (binding->xdgOutput != nullptr) {
+	    zxdg_output_v1_destroy (binding->xdgOutput);
+	}
+	if (binding->output != nullptr) {
+	    wl_output_destroy (binding->output);
+	}
+	delete binding;
+    }
+    this->m_outputs.clear ();
+    this->m_outputNames.clear ();
+
+    if (this->m_xdgOutputManager != nullptr) {
+	zxdg_output_manager_v1_destroy (this->m_xdgOutputManager);
+	this->m_xdgOutputManager = nullptr;
+    }
+    if (this->m_toplevelManager != nullptr) {
+	zwlr_foreign_toplevel_manager_v1_destroy (this->m_toplevelManager);
+	this->m_toplevelManager = nullptr;
+    }
+    if (this->m_registry != nullptr) {
+	wl_registry_destroy (this->m_registry);
+	this->m_registry = nullptr;
+    }
+    if (this->m_display != nullptr) {
+	wl_display_disconnect (this->m_display);
+	this->m_display = nullptr;
     }
 }
 
 bool WaylandFullScreenDetector::anythingFullscreen () const {
-    if (!m_toplevelManager) {
+    if (!this->m_toplevelManager || !this->m_display) {
 	return false;
     }
-    wl_display_roundtrip (m_display);
-    return m_fullscreenCount > 0;
+
+    wl_display_roundtrip (this->m_display);
+
+    const auto& ctx = this->getApplicationContext ();
+    std::set<std::string> managedOutputs;
+    for (const auto& [screen, _] : ctx.settings.general.screenBackgrounds) {
+	if (screen.rfind ("span:", 0) != 0) {
+	    managedOutputs.insert (screen);
+	}
+    }
+    for (const auto& spanGroup : ctx.settings.general.spanGroups) {
+	for (const auto& screen : spanGroup.screens) {
+	    managedOutputs.insert (screen);
+	}
+    }
+
+    if (managedOutputs.empty ()) {
+	for (const auto* toplevel : this->m_toplevels) {
+	    if (isRelevant (ctx, toplevel->currentFullscreen, toplevel->currentActivated, toplevel->currentAppId)) {
+		return true;
+	    }
+	}
+	return false;
+    }
+
+    std::set<std::string> coveredOutputs;
+    for (const auto* toplevel : this->m_toplevels) {
+	if (!isRelevant (ctx, toplevel->currentFullscreen, toplevel->currentActivated, toplevel->currentAppId)) {
+	    continue;
+	}
+
+	// If the compositor does not report output_enter for this toplevel, fall back safely to global pause
+	if (toplevel->outputs.empty ()) {
+	    return true;
+	}
+
+	for (wl_output* out : toplevel->outputs) {
+	    const auto it = this->m_outputNames.find (out);
+	    if (it != this->m_outputNames.end () && managedOutputs.contains (it->second)) {
+		coveredOutputs.insert (it->second);
+	    }
+	}
+
+	if (coveredOutputs.size () == managedOutputs.size ()) {
+	    return true;
+	}
+    }
+
+    return false;
 }
 
 void WaylandFullScreenDetector::reset () { }
 
 __attribute__ ((constructor)) void registerWaylandFullscreenDetector () {
     sVideoFactories.registerFullscreenDetector (
-	"wayland", [] (ApplicationContext& context, VideoDriver& driver) -> std::unique_ptr<FullScreenDetector> {
+	"wayland", [] (ApplicationContext& context, VideoDriver&) -> std::unique_ptr<FullScreenDetector> {
 	    return std::make_unique<WaylandFullScreenDetector> (context);
 	}
     );

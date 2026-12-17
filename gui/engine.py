@@ -10,6 +10,7 @@ from typing import Any
 
 from config import load_pid_state, save_pid_state
 from models import GlobalSettings, MonitorAssignment
+from monitors import detect_session_type, is_wayland_session
 
 
 def _is_engine_pid_alive(pid: int) -> bool:
@@ -112,17 +113,29 @@ class EngineManager:
     def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()
         env.pop("GDK_DEBUG", None)
-        env.setdefault("XDG_SESSION_TYPE", "x11")
-        env["__GL_THREADED_OPTIMIZATIONS"] = "0"
+        env["XDG_SESSION_TYPE"] = detect_session_type()
+        env.setdefault("__GL_THREADED_OPTIMIZATIONS", "0")
         return env
 
     def _common_args(self, settings: GlobalSettings) -> list[str]:
         cmd = [settings.binary_path]
         if settings.assets_dir and Path(settings.assets_dir).is_dir():
             cmd += ["--assets-dir", settings.assets_dir]
-        cmd += ["--x11-mode", settings.x11_mode]
-        if settings.mouse_passthrough:
-            cmd.append("--mouse-passthrough")
+        if is_wayland_session():
+            cmd += ["--layer", settings.wayland_layer]
+            if not settings.no_fullscreen_pause:
+                if settings.wayland_fullscreen_pause_only_active:
+                    cmd.append("--fullscreen-pause-only-active")
+                for app_id in settings.wayland_fullscreen_pause_ignore_appids:
+                    cleaned = app_id.strip()
+                    if cleaned:
+                        cmd += ["--fullscreen-pause-ignore-appid", cleaned]
+        else:
+            cmd += ["--x11-mode", settings.x11_mode]
+            if settings.mouse_passthrough:
+                cmd.append("--mouse-passthrough")
+        if settings.hwdec and settings.hwdec != "auto":
+            cmd += ["--hwdec", settings.hwdec]
         if settings.disable_mouse:
             cmd.append("--disable-mouse")
         if settings.disable_parallax:
@@ -203,13 +216,15 @@ class EngineManager:
         active = {m: a for m, a in assignments.items() if a.wallpaper_path}
         if not active:
             return ""
-        if settings.x11_mode == "root":
+        session_type = detect_session_type()
+        env_prefix = f"XDG_SESSION_TYPE={session_type} __GL_THREADED_OPTIMIZATIONS=0 "
+        if not is_wayland_session() and settings.x11_mode == "root":
             cmd = self.build_root_combined_command(active, settings)
-            return "XDG_SESSION_TYPE=x11 __GL_THREADED_OPTIMIZATIONS=0 " + shlex.join(cmd)
+            return env_prefix + shlex.join(cmd)
         lines: list[str] = []
         for mname, assign in active.items():
             cmd = self.build_monitor_command(mname, assign, settings)
-            lines.append("XDG_SESSION_TYPE=x11 __GL_THREADED_OPTIMIZATIONS=0 " + shlex.join(cmd) + " &")
+            lines.append(env_prefix + shlex.join(cmd) + " &")
         return "\n".join(lines)
 
     def _validate_binary(self, settings: GlobalSettings) -> str | None:
@@ -231,8 +246,8 @@ class EngineManager:
         if not assignment.wallpaper_path or not Path(assignment.wallpaper_path).is_dir():
             return False, "桌布路徑不存在"
 
-        # Root pixmap mode shares one X11 root pixmap across all screens
-        if settings.x11_mode == "root":
+        # Root pixmap mode shares one X11 root pixmap across all screens (X11 only)
+        if not is_wayland_session() and settings.x11_mode == "root":
             merged = dict(all_assignments or {})
             merged[monitor_name] = assignment
             return self.apply_all(merged, settings)
@@ -295,7 +310,7 @@ class EngineManager:
         if not active:
             return False, "尚未為任何螢幕選擇桌布"
 
-        if settings.x11_mode == "root":
+        if not is_wayland_session() and settings.x11_mode == "root":
             self.stop_all()
             cmd = self.build_root_combined_command(active, settings)
             log_dir = Path.home() / ".config" / "linux-wallpaperengine-gui" / "logs"
@@ -375,6 +390,8 @@ class EngineManager:
         if settings.assets_dir and Path(settings.assets_dir).is_dir():
             cmd += ["--assets-dir", settings.assets_dir]
         cmd += ["--window", f"120x120x{w}x{h}", "--no-fullscreen-pause"]
+        if settings.hwdec and settings.hwdec != "auto":
+            cmd += ["--hwdec", settings.hwdec]
         if assignment:
             cmd += ["--fps", str(assignment.fps)]
             if assignment.silent:

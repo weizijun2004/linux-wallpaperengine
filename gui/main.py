@@ -17,10 +17,10 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, GLib, Gtk
 
-from config import get_restore_command, load_config, save_config
+from config import get_autostart_snippet, load_config, resolve_monitor_keys, save_config
 from engine import EngineManager
 from models import AppConfig, MonitorAssignment, MonitorInfo, WallpaperItem
-from monitors import detect_monitors
+from monitors import detect_monitors, detect_session_type
 from scanner import scan_wallpapers
 from widgets.monitor_map import MonitorMap
 from widgets.preview_pane import PreviewPane
@@ -168,6 +168,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._cfg = cfg
         self._engine = EngineManager()
         self._monitors: list[MonitorInfo] = []
+        self._monitor_config_keys: dict[str, str] = {}
         self._selected_monitor: str = ""
         self._wallpapers: list[WallpaperItem] = []
         self._wp_by_path: dict[str, WallpaperItem] = {}
@@ -325,27 +326,46 @@ class MainWindow(Adw.ApplicationWindow):
     def _get_monitor_info(self, name: str) -> MonitorInfo | None:
         return next((m for m in self._monitors if m.name == name), None)
 
+    def _get_existing_assignment(self, monitor_name: str) -> MonitorAssignment | None:
+        cfg_key = self._monitor_config_keys.get(monitor_name, monitor_name)
+        return self._cfg.monitors.get(cfg_key)
+
     def _get_assignment(self, monitor_name: str) -> MonitorAssignment:
-        if monitor_name not in self._cfg.monitors:
+        cfg_key = self._monitor_config_keys.get(monitor_name, monitor_name)
+        if cfg_key not in self._cfg.monitors:
             # Default secondary monitors to silent to avoid overlapping audio
             mon = self._get_monitor_info(monitor_name)
             is_secondary = mon is not None and not mon.primary and len(self._monitors) > 1
-            self._cfg.monitors[monitor_name] = MonitorAssignment(silent=is_secondary)
-        return self._cfg.monitors[monitor_name]
+            self._cfg.monitors[cfg_key] = MonitorAssignment(
+                silent=is_secondary,
+                monitor_make=mon.make if mon else "",
+                monitor_model=mon.model if mon else "",
+                monitor_serial=mon.serial if mon else "",
+            )
+        return self._cfg.monitors[cfg_key]
 
     def _refresh_monitors(self, notify: bool = False) -> None:
         self._monitors = detect_monitors()
+        self._monitor_config_keys, meta_dirty = resolve_monitor_keys(
+            self._cfg, self._monitors, create_missing=True
+        )
+        if meta_dirty:
+            self._schedule_save()
+
         names = [m.name for m in self._monitors]
         if self._selected_monitor not in names and self._monitors:
             prim = next((m.name for m in self._monitors if m.primary), self._monitors[0].name)
             self._selected_monitor = prim
 
         self._monitor_map.set_monitors(self._monitors, self._selected_monitor)
+        session_lbl = "Wayland" if detect_session_type() == "wayland" else "X11"
         desc_parts = [f"{m.name} {m.resolution_label}({m.orientation_label})" for m in self._monitors]
-        self._mon_summary_lbl.set_label(f"偵測到 {len(self._monitors)} 個螢幕\n" + " · ".join(desc_parts))
+        self._mon_summary_lbl.set_label(
+            f"{session_lbl} · 偵測到 {len(self._monitors)} 個螢幕\n" + " · ".join(desc_parts)
+        )
         self._sync_visual_states()
         if notify:
-            self._toast(f"已重新偵測到 {len(self._monitors)} 個螢幕")
+            self._toast(f"已重新偵測到 {len(self._monitors)} 個螢幕 ({session_lbl})")
 
     def _reload_wallpapers(self) -> None:
         self._wallpapers = scan_wallpapers(self._cfg.settings.wallpaper_dirs)
@@ -384,7 +404,7 @@ class MainWindow(Adw.ApplicationWindow):
             if is_run:
                 running_monitors.add(mon.name)
             running_wp = self._engine.get_running_wallpaper(mon.name) if is_run else ""
-            assign = self._cfg.monitors.get(mon.name)
+            assign = self._get_existing_assignment(mon.name)
             wp_path = running_wp or (assign.wallpaper_path if assign else "")
 
             if wp_path:
@@ -455,20 +475,24 @@ class MainWindow(Adw.ApplicationWindow):
         assign.wallpaper_path = self._selected_wp.path
         save_config(self._cfg)
 
+        live_all = {mon.name: self._get_assignment(mon.name) for mon in self._monitors}
         ok, msg = self._engine.apply_monitor(
             self._selected_monitor,
             assign,
             self._cfg.settings,
-            all_assignments=self._cfg.monitors,
+            all_assignments=live_all,
         )
         self._toast(msg, timeout=4 if not ok else 2)
         self._sync_visual_states()
         self._sync_inspector()
 
     def _on_apply_all(self, _btn: Gtk.Button | None = None) -> None:
-        # Ensure active monitors dictionary only includes connected screens
-        connected_names = {m.name for m in self._monitors}
-        active = {m: a for m, a in self._cfg.monitors.items() if m in connected_names and a.wallpaper_path}
+        # Build active monitor assignments keyed by current session's live connector names
+        active: dict[str, MonitorAssignment] = {}
+        for mon in self._monitors:
+            assign = self._get_existing_assignment(mon.name)
+            if assign and assign.wallpaper_path:
+                active[mon.name] = assign
         if not active and self._selected_monitor and self._selected_wp:
             assign = self._get_assignment(self._selected_monitor)
             assign.wallpaper_path = self._selected_wp.path
@@ -524,11 +548,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._preview_pane.set_running_states(is_run, self._engine.is_preview_running())
 
     def _on_copy_cli(self) -> None:
-        restore_cmd = get_restore_command()
-        snippet = f"exec --no-startup-id {restore_cmd}"
+        label, snippet = get_autostart_snippet()
         clipboard = Gdk.Display.get_default().get_clipboard()
         clipboard.set(snippet)
-        self._toast(f"已複製開機還原指令：{snippet}")
+        self._toast(f"已複製 {label} 開機還原指令：{snippet}")
 
     def _on_open_settings(self, _btn: Gtk.Button) -> None:
         def _changed(paths_changed: bool) -> None:
@@ -596,7 +619,7 @@ class WallpaperApp(Adw.Application):
 
 
 def main(argv: list[str] | None = None) -> int:
-    os.environ.setdefault("XDG_SESSION_TYPE", "x11")
+    os.environ["XDG_SESSION_TYPE"] = detect_session_type()
     app = WallpaperApp()
     return app.run(sys.argv if argv is None else argv)
 

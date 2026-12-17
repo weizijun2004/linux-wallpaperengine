@@ -11,6 +11,7 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+from config import get_autostart_snippet
 from models import MonitorAssignment, MonitorInfo, WallpaperItem, WallpaperProperty
 from widgets import pixbuf_to_texture
 
@@ -243,9 +244,12 @@ class PreviewPane(Gtk.Box):
         self._props_rows: list[Gtk.Widget] = []
         content.append(self._props_group)
 
-        # Subtle footer: copy i3 autostart restore command
-        cli_btn = Gtk.Button(label="複製開機自動還原指令 (i3)")
-        cli_btn.set_tooltip_text("複製類似 nitrogen --restore 的指令，貼進 ~/.config/i3/config 即可每次開機自動套用最新桌布組合")
+        # Subtle footer: copy session-appropriate autostart restore command
+        comp_label, _ = get_autostart_snippet()
+        cli_btn = Gtk.Button(label=f"複製開機自動還原指令 ({comp_label})")
+        cli_btn.set_tooltip_text(
+            "複製類似 nitrogen --restore 的指令，加入視窗管理員／桌面設定即可每次開機自動套用最新桌布組合"
+        )
         cli_btn.add_css_class("flat")
         cli_btn.connect("clicked", lambda *_: self._on_copy_cli())
         content.append(cli_btn)
@@ -333,8 +337,9 @@ class PreviewPane(Gtk.Box):
             self._start_preview_media(item)
 
         if monitor:
+            model_part = f" · {monitor.model_label}" if monitor.model_label else ""
             self._target_lbl.set_label(
-                f"目標螢幕：{monitor.name} ({monitor.resolution_label} · {monitor.orientation_label})"
+                f"目標螢幕：{monitor.name}{model_part} ({monitor.resolution_label} · {monitor.orientation_label})"
             )
             self._apply_btn.set_label(f"套用到 {monitor.name}")
         else:

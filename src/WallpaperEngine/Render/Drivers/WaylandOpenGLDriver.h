@@ -74,7 +74,10 @@ public:
     [[nodiscard]] void* getProcAddress (const char* name) const override;
 
     void onLayerClose (Output::WaylandOutputViewport*);
+    void onGlobalRemoved (uint32_t id);
+    void destroyViewport (Output::WaylandOutputViewport* viewport);
     Output::WaylandOutputViewport* surfaceToViewport (const wl_surface*) const;
+    [[nodiscard]] bool isRegistryInitialized () const { return this->m_registryInitialized; }
 
     Output::WaylandOutputViewport* viewportInFocus = nullptr;
 
@@ -95,10 +98,13 @@ private:
 
     void initWaylandRegistry ();
     void setupOutputLayerSurfaces ();
+    void setupPendingOutputs ();
+    [[nodiscard]] bool shouldSetupOutput (const std::string& name) const;
     void initEGL ();
     void initGLEW ();
     void finishEGL () const;
 
+    bool m_registryInitialized = false;
     uint32_t m_frameCounter = 0;
     ApplicationContext& m_context;
     WaylandMouseInput m_mouseInput;

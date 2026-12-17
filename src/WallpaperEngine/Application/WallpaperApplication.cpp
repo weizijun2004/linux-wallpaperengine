@@ -700,13 +700,22 @@ void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename
 }
 
 void WallpaperApplication::setupOutput () {
-    const char* XDG_SESSION_TYPE = getenv ("XDG_SESSION_TYPE");
+    const char* envSessionType = getenv ("XDG_SESSION_TYPE");
+    std::string sessionType = envSessionType ? envSessionType : "";
 
-    if (!XDG_SESSION_TYPE) {
-	sLog.exception (
-	    "Cannot read environment variable XDG_SESSION_TYPE, window server detection failed. Please ensure proper "
-	    "values are set"
-	);
+    if (sessionType.empty ()) {
+	const char* waylandDisplay = getenv ("WAYLAND_DISPLAY");
+	const char* x11Display = getenv ("DISPLAY");
+	if (waylandDisplay && *waylandDisplay) {
+	    sessionType = "wayland";
+	} else if (x11Display && *x11Display) {
+	    sessionType = "x11";
+	} else {
+	    sLog.exception (
+		"Cannot read environment variable XDG_SESSION_TYPE, window server detection failed. Please ensure "
+		"proper values are set"
+	    );
+	}
     }
 
     sLog.debug ("Checking for window servers: ");
@@ -716,10 +725,10 @@ void WallpaperApplication::setupOutput () {
     }
 
     this->m_videoDriver = sVideoFactories.createVideoDriver (
-	this->m_context.settings.render.mode, XDG_SESSION_TYPE, this->m_context, *this
+	this->m_context.settings.render.mode, sessionType, this->m_context, *this
     );
     this->m_fullScreenDetector
-	= sVideoFactories.createFullscreenDetector (XDG_SESSION_TYPE, this->m_context, *this->m_videoDriver);
+	= sVideoFactories.createFullscreenDetector (sessionType, this->m_context, *this->m_videoDriver);
 }
 
 void WallpaperApplication::setupAudio () {
